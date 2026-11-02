@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+import cv2
+import numpy as np
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -33,71 +37,120 @@ class StabilizeVideoTests(unittest.TestCase):
 
     def test_smoothing_is_capped_for_short_shots(self) -> None:
         args = stabilize_video.build_parser().parse_args(["--source", "source.mp4", "--smoothing", "30"])
-        commands = []
-        with tempfile.TemporaryDirectory() as tmp_text, mock.patch.object(stabilize_video, "run", side_effect=lambda command, **kwargs: commands.append(command)):
+        motions = [stabilize_video.STILL] * 9
+        with (
+            tempfile.TemporaryDirectory() as tmp_text,
+            mock.patch.object(stabilize_video, "track_camera_motion", return_value=motions),
+            mock.patch.object(stabilize_video, "smooth_corrections", wraps=stabilize_video.smooth_corrections) as smooth,
+            mock.patch.object(stabilize_video, "run"),
+        ):
             stabilize_video.stabilize_shot(
-                "ffmpeg", Path("source.mp4"), Path(tmp_text), 0, 0, 9, 24.0, args, "yuv420p"
+                "ffmpeg", Path("source.mp4"), Path(tmp_text), 0, 0, 9, 24.0, args, "yuv420p", (160, 96)
             )
 
-        transform_command = commands[1]
-        filter_graph = transform_command[transform_command.index("-vf") + 1]
-        self.assertIn("smoothing=4", filter_graph)
-        self.assertIn("maxangle=0.05235988", filter_graph)
+        self.assertEqual(smooth.call_args.args[1:], (4, 48, 3.0))
 
-    def test_motion_guard_rejects_large_failed_global_fit(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_text:
-            report = Path(tmp_text) / "global_motions.trf"
-            report.write_text(
-                "0 0 0 0 0 1\n"
-                "# no fields\n"
-                "0 0.4 -0.8 0.0002 0 0\n"
-                "# 4.2 3\n"
-                "0 1.8 -71.6 -0.0081 0.39 1\n"
-                "# 698.4 3\n",
-                encoding="utf-8",
-            )
-
-            reason = stabilize_video.unreliable_motion_report(report, 108)
-
-        self.assertIn("71.6px", reason)
-
-    def test_motion_guard_allows_confident_fast_camera_move(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_text:
-            report = Path(tmp_text) / "global_motions.trf"
-            report.write_text(
-                "0 0 0 0 0 1\n"
-                "# no fields\n"
-                "0 18 2 0.002 0 0\n"
-                "# 2.0 3\n",
-                encoding="utf-8",
-            )
-
-            reason = stabilize_video.unreliable_motion_report(report, 48)
-
-        self.assertEqual(reason, "")
-
-    def test_unreliable_shot_is_reencoded_without_transform(self) -> None:
+    def test_warp_runs_in_444_and_applies_absolute_corrections(self) -> None:
+        # libvidstab corrupts 4:2:2 frames, and ARP supplies final per-frame corrections itself.
         args = stabilize_video.build_parser().parse_args(["--source", "source.mp4"])
         commands = []
+        with (
+            tempfile.TemporaryDirectory() as tmp_text,
+            mock.patch.object(stabilize_video, "track_camera_motion", return_value=[stabilize_video.STILL] * 24),
+            mock.patch.object(stabilize_video, "run", side_effect=lambda command, **kwargs: commands.append(command)),
+        ):
+            stabilize_video.stabilize_shot(
+                "ffmpeg", Path("source.mp4"), Path(tmp_text), 0, 0, 24, 24.0, args, "yuv422p10le", (160, 96)
+            )
+            transforms = (Path(tmp_text) / "shot_0000.trf").read_text(encoding="utf-8")
+
+        filter_graph = commands[0][commands[0].index("-vf") + 1]
+        self.assertIn("format=yuv444p,vidstabtransform=", filter_graph)
+        self.assertIn("relative=0:smoothing=0", filter_graph)
+        self.assertIn("format=yuv422p10le,", filter_graph)
+        self.assertEqual(len([line for line in transforms.splitlines() if not line.startswith("#")]), 24)
+
+    def test_untrackable_frames_are_bridged_from_neighbours(self) -> None:
+        lost = stabilize_video.FrameMotion(0.0, 0.0, 0.0, False)
+        step = stabilize_video.FrameMotion(2.0, -1.0, 0.0, True)
+        repaired = stabilize_video.repair_unreliable([stabilize_video.STILL, step, lost, step, step])
+
+        self.assertEqual((repaired[2].dx, repaired[2].dy), (2.0, -1.0))
+        self.assertFalse(repaired[2].reliable)
+
+    def test_smoothing_cancels_jitter_but_follows_a_steady_pan(self) -> None:
+        pan = [stabilize_video.FrameMotion(3.0, 0.0, 0.0, True)] * 40
+        corrections = stabilize_video.smooth_corrections([stabilize_video.STILL, *pan], 8, 48, 3.0)
+        self.assertLess(abs(corrections[:, :2]).max(), 1e-6)
+
+        jolt = [stabilize_video.STILL] * 20 + [stabilize_video.FrameMotion(0.0, 6.0, 0.0, True)] + [stabilize_video.STILL] * 20
+        corrections = stabilize_video.smooth_corrections(jolt, 8, 48, 3.0)
+        stabilized_steps = np.array([m.dy for m in jolt]) + np.diff(corrections[:, 1], prepend=0.0)
+        self.assertLess(abs(stabilized_steps).max(), 1.0)
+
+    def test_corrections_are_clamped_to_the_configured_limits(self) -> None:
+        jolt = [stabilize_video.STILL] * 10 + [stabilize_video.FrameMotion(200.0, 0.0, 0.2, True)] + [stabilize_video.STILL] * 10
+        corrections = stabilize_video.smooth_corrections(jolt, 6, 48, 3.0)
+
+        self.assertLessEqual(abs(corrections[:, 0]).max(), 48.0)
+        self.assertLessEqual(abs(corrections[:, 2]).max(), math.radians(3.0) + 1e-9)
+
+    def test_mostly_untrackable_shot_is_reencoded_without_transform(self) -> None:
+        args = stabilize_video.build_parser().parse_args(["--source", "source.mp4"])
+        lost = stabilize_video.FrameMotion(0.0, 0.0, 0.0, False)
+        commands = []
+        with (
+            tempfile.TemporaryDirectory() as tmp_text,
+            mock.patch.object(stabilize_video, "track_camera_motion", return_value=[stabilize_video.STILL] + [lost] * 23),
+            mock.patch.object(stabilize_video, "run", side_effect=lambda command, **kwargs: commands.append(command)),
+        ):
+            stabilize_video.stabilize_shot(
+                "ffmpeg", Path("source.mp4"), Path(tmp_text), 0, 0, 24, 24.0, args, "yuv420p", (160, 96)
+            )
+
+        self.assertEqual(len(commands), 1)
+        self.assertNotIn("vidstabtransform", commands[0][commands[0].index("-vf") + 1])
+
+    def test_end_to_end_removes_known_shake_from_a_422_clip(self) -> None:
+        ffmpeg = find_ffmpeg()
+        width, height, frames = 320, 240, 36
+        rng = np.random.default_rng(7)
+        texture = cv2.GaussianBlur(rng.uniform(40, 220, (height + 80, width + 80)).astype(np.float32), (0, 0), 2.0)
+        shake = rng.uniform(-5, 5, (frames, 2)).round().astype(int)
         with tempfile.TemporaryDirectory() as tmp_text:
-            work_dir = Path(tmp_text)
+            folder = Path(tmp_text)
+            source = folder / "shaky.mkv"
+            output = folder / "steady.mkv"
+            clip = b"".join(
+                np.clip(texture[40 + dy:40 + dy + height, 40 + dx:40 + dx + width], 0, 255).astype(np.uint8).tobytes()
+                for dx, dy in shake
+            )
+            subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
+                    "-s", f"{width}x{height}", "-r", "24", "-i", "-", "-pix_fmt", "yuv422p", "-c:v", "ffv1", str(source),
+                ],
+                input=clip,
+                check=True,
+            )
+            args = stabilize_video.build_parser().parse_args(
+                ["--source", str(source), "--output", str(output), "--single-shot", "--smoothing", "8",
+                 "--zoom", "0", "--intermediate-profile", "lossless"]
+            )
+            self.assertEqual(stabilize_video.main_with_args(args), 0)
+            result = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", str(output), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                check=True,
+                capture_output=True,
+            )
 
-            def fake_run(command, **_kwargs):
-                commands.append(command)
-                if len(commands) == 2:
-                    (work_dir / "global_motions.trf").write_text(
-                        "0 0 0 0 0 1\n0 0 -64 0 0 1\n",
-                        encoding="utf-8",
-                    )
-
-            with mock.patch.object(stabilize_video, "run", side_effect=fake_run):
-                stabilize_video.stabilize_shot(
-                    "ffmpeg", Path("source.mp4"), work_dir, 0, 0, 24, 24.0, args, "yuv420p"
-                )
-
-        self.assertEqual(len(commands), 3)
-        fallback_filter = commands[2][commands[2].index("-vf") + 1]
-        self.assertNotIn("vidstabtransform", fallback_filter)
+        steady = np.frombuffer(result.stdout, np.uint8).reshape(-1, height, width).astype(np.float32)
+        self.assertEqual(len(steady), frames)
+        centre = (slice(40, height - 40), slice(40, width - 40))
+        window = cv2.createHanningWindow((width - 80, height - 80), cv2.CV_32F)
+        positions = np.array([cv2.phaseCorrelate(steady[0][centre], frame[centre], window)[0] for frame in steady])
+        jitter = np.abs(np.diff(positions, axis=0)).max()
+        self.assertLess(jitter, 2.0, f"residual frame-to-frame shake {jitter:.2f}px (input up to 10px)")
 
     def test_audio_mux_does_not_trim_the_authoritative_video_stream(self) -> None:
         commands = []

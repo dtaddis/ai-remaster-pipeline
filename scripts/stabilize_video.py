@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""Scene-aware two-pass video stabilization using FFmpeg/libvidstab.
+"""Scene-aware two-pass video stabilization.
 
 The source is divided at detected shot boundaries before motion analysis.  Each shot gets its own
-transform file, preventing a cut or dissolve from being interpreted as camera movement.  The
-intermediate codec follows ARP's global Intermediate Stage Video setting.
+camera path, preventing a cut or dissolve from being interpreted as camera movement.
+
+Pass one tracks the camera with OpenCV.  Features are tracked across many frames and the global
+motion is fitted to the long-lived ones, so rigid distant content (horizon, ships, buildings,
+clouds) wins over short-lived texture such as waves, foliage or film grain.  libvidstab's own
+detector fits each frame pair independently and flips between those motion layers on footage
+like a ship at sea.  Pass two smooths the camera path here and hands libvidstab only the final
+per-frame corrections to warp.  The intermediate codec follows ARP's global Intermediate Stage
+Video setting.
 """
 from __future__ import annotations
 
@@ -15,7 +22,10 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, NamedTuple
+
+import cv2
+import numpy as np
 
 import artifact_ids as aid
 from common import ROOT, file_fingerprint, find_ffmpeg, resolve_path, resumable_output, root_relative, write_signature
@@ -25,6 +35,26 @@ from intermediate_video import canonical_profile, codec_args as intermediate_cod
 
 
 DEFAULT_OUTPUT_ROOT = ROOT / "intermediate" / "stabilized"
+
+# Motion analysis runs on a downscaled greyscale copy; corrections are scaled back to source pixels.
+ANALYSIS_WIDTH = 960
+MAX_TRACKS = 800
+# A track must have followed the camera model for this many frames before it steers the fit.
+ESTABLISHED_TRACK_AGE = 6
+# A shot whose camera cannot be followed on most frames is left untouched rather than guessed at.
+MAX_UNRELIABLE_FRACTION = 0.5
+
+
+class FrameMotion(NamedTuple):
+    """How the picture content moved since the previous frame, measured at the frame centre."""
+
+    dx: float
+    dy: float
+    angle: float  # radians, OpenCV image orientation
+    reliable: bool
+
+
+STILL = FrameMotion(0.0, 0.0, 0.0, True)
 
 
 def clamp(value: float, lower: float, upper: float) -> float:
@@ -127,47 +157,177 @@ def encoder_args(profile: str, pix_fmt: str) -> list[str]:
     return args
 
 
-def unreliable_motion_report(path: Path, frame_count: int) -> str:
-    """Describe an unusable libvidstab global-motion fit, or return an empty string.
+def analysis_size(width: int, height: int) -> tuple[int, int]:
+    analysis_width = min(ANALYSIS_WIDTH, int(width))
+    analysis_height = max(2, int(round(height * analysis_width / max(1, width) / 2.0)) * 2)
+    return analysis_width, analysis_height
 
-    With ``debug=1``, vidstabtransform writes one global transform per frame.  The final field
-    marks fits for which the robust estimator had to fall back.  A fallback by itself is harmless
-    (the first frame always has one), but a large fallback transform is not: smoothing spreads the
-    bad estimate into neighbouring frames and makes an otherwise steady shot lurch.
-    """
-    if not path.is_file():
-        return ""
-    motions: list[tuple[float, float, float, bool]] = []
+
+def analysis_frames(ffmpeg: str, source: Path, start: int, end: int, width: int, height: int) -> Iterator[np.ndarray]:
+    """Yield the shot's frames as downscaled greyscale arrays."""
+    analysis_width, analysis_height = analysis_size(width, height)
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(source), "-map", "0:v:0", "-an",
+        "-vf", (
+            f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,"
+            f"scale={analysis_width}:{analysis_height}:flags=area,format=gray"
+        ),
+        "-f", "rawvideo", "-",
+    ]
+    frame_bytes = analysis_width * analysis_height
+    process = subprocess.Popen(command, stdout=subprocess.PIPE)
     try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line or line.startswith("#"):
-                continue
-            fields = line.split()
-            if len(fields) < 6:
-                continue
-            motions.append((float(fields[1]), float(fields[2]), float(fields[3]), bool(int(float(fields[5])))))
-    except (OSError, ValueError):
-        return ""
-    # The no-fields transform for frame zero is intentionally marked as a fallback.
-    suspicious = [
-        (x, y, angle)
-        for x, y, angle, fallback in motions[1:]
-        if fallback and (math.hypot(x, y) > 12.0 or abs(angle) > math.radians(0.75))
-    ]
-    extreme = [
-        (x, y, angle)
-        for x, y, angle in suspicious
-        if math.hypot(x, y) > 32.0 or abs(angle) > math.radians(1.5)
-    ]
-    allowance = max(2, math.ceil(max(1, frame_count - 1) * 0.03))
-    if not extreme and len(suspicious) < allowance:
-        return ""
-    worst_shift = max((math.hypot(x, y) for x, y, _angle in suspicious), default=0.0)
-    worst_angle = max((math.degrees(abs(angle)) for _x, _y, angle in suspicious), default=0.0)
-    return (
-        f"{len(suspicious)} unreliable frame fit(s), worst translation {worst_shift:.1f}px, "
-        f"worst rotation {worst_angle:.2f} degrees"
-    )
+        assert process.stdout is not None
+        while True:
+            data = process.stdout.read(frame_bytes)
+            if len(data) < frame_bytes:
+                break
+            yield np.frombuffer(data, np.uint8).reshape(analysis_height, analysis_width)
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        process.wait()
+
+
+def picture_mask(gray: np.ndarray, margin: int) -> np.ndarray:
+    """Mask the live picture, excluding letterbox/pillarbox bars and the static edge where they meet it."""
+    lit = gray > 18
+    columns = np.flatnonzero(lit.mean(axis=0) >= 0.035)
+    rows = np.flatnonzero(lit.mean(axis=1) >= 0.035)
+    mask = np.zeros_like(gray)
+    if len(columns) and len(rows):
+        top, bottom = rows[0] + margin, rows[-1] + 1 - margin
+        left, right = columns[0] + margin, columns[-1] + 1 - margin
+        if bottom > top and right > left:
+            mask[top:bottom, left:right] = 255
+    return mask
+
+
+def track_camera_motion(ffmpeg: str, source: Path, start: int, end: int, width: int, height: int) -> list[FrameMotion]:
+    """Measure frame-to-frame camera motion for one shot; the first frame is always STILL."""
+    equalize = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    motions = [STILL]
+    previous: np.ndarray | None = None
+    previous_raw: np.ndarray | None = None
+    tracks = np.empty((0, 2), np.float32)
+    ages = np.empty(0, np.int32)
+    scale = 1.0
+    centre = np.zeros(3)
+    for raw in analysis_frames(ffmpeg, source, start, end, width, height):
+        # Local contrast equalisation keeps tracking steady through archive flicker.
+        current = equalize.apply(raw)
+        if previous is None or previous_raw is None:
+            previous, previous_raw = current, raw
+            scale = width / raw.shape[1]
+            centre = np.array([raw.shape[1] / 2.0, raw.shape[0] / 2.0, 1.0])
+            continue
+        mask = picture_mask(previous_raw, margin=12)
+        if len(tracks) < MAX_TRACKS:
+            for x, y in tracks.astype(int):
+                cv2.circle(mask, (int(x), int(y)), 8, 0, -1)
+            found = cv2.goodFeaturesToTrack(
+                previous, maxCorners=MAX_TRACKS - len(tracks), qualityLevel=0.01, minDistance=8, mask=mask, blockSize=7
+            )
+            if found is not None:
+                tracks = np.vstack([tracks, found.reshape(-1, 2)])
+                ages = np.concatenate([ages, np.zeros(len(found), np.int32)])
+        motion = FrameMotion(0.0, 0.0, 0.0, False)
+        if len(tracks) >= 24:
+            points = tracks.reshape(-1, 1, 2)
+            moved, status, _err = cv2.calcOpticalFlowPyrLK(previous, current, points, None, winSize=(21, 21), maxLevel=4)
+            returned, back_status, _err = cv2.calcOpticalFlowPyrLK(current, previous, moved, None, winSize=(21, 21), maxLevel=4)
+            round_trip = np.linalg.norm((points - returned).reshape(-1, 2), axis=1)
+            kept = (status.ravel() == 1) & (back_status.ravel() == 1) & (round_trip < 0.5)
+            before, after, kept_ages = tracks[kept], moved.reshape(-1, 2)[kept], ages[kept]
+            tracks, ages = after.astype(np.float32), kept_ages + 1
+            # Fit to established tracks when there are enough of them, otherwise to everything.
+            for chosen in (kept_ages >= ESTABLISHED_TRACK_AGE, np.ones(len(kept_ages), bool)):
+                if chosen.sum() < 16:
+                    continue
+                model, inliers = cv2.estimateAffinePartial2D(
+                    before[chosen], after[chosen], method=cv2.RANSAC, ransacReprojThreshold=1.0,
+                    maxIters=4000, confidence=0.999, refineIters=20,
+                )
+                if model is None or inliers is None or int(inliers.sum()) < max(12, 0.3 * chosen.sum()):
+                    continue
+                moved_centre = model @ centre
+                motion = FrameMotion(
+                    float(moved_centre[0] - centre[0]) * scale,
+                    float(moved_centre[1] - centre[1]) * scale,
+                    math.atan2(model[1, 0], model[0, 0]),
+                    True,
+                )
+                # Drop tracks that disagree with the camera (waves, moving people) so they never age in.
+                predicted = np.hstack([before, np.ones((len(before), 1))]) @ model.T
+                agrees = np.linalg.norm(predicted - after, axis=1) < 2.0
+                tracks, ages = tracks[agrees], ages[agrees]
+                break
+        else:
+            tracks, ages = np.empty((0, 2), np.float32), np.empty(0, np.int32)
+        motions.append(motion)
+        previous, previous_raw = current, raw
+    return motions
+
+
+def repair_unreliable(motions: list[FrameMotion]) -> list[FrameMotion]:
+    """Replace each untrackable frame with the median of its reliable neighbours."""
+    repaired = list(motions)
+    for index, motion in enumerate(motions):
+        if motion.reliable:
+            continue
+        neighbours = [m for m in motions[max(0, index - 3):index + 4] if m.reliable]
+        if neighbours:
+            repaired[index] = FrameMotion(
+                float(np.median([m.dx for m in neighbours])),
+                float(np.median([m.dy for m in neighbours])),
+                float(np.median([m.angle for m in neighbours])),
+                False,
+            )
+        else:
+            repaired[index] = FrameMotion(0.0, 0.0, 0.0, False)
+    return repaired
+
+
+def smooth_corrections(
+    motions: list[FrameMotion], radius: int, max_shift: int, max_angle_degrees: float
+) -> np.ndarray:
+    """Per-frame (x, y, angle) corrections that move each frame onto a Gaussian-smoothed camera path."""
+    path = np.cumsum([(m.dx, m.dy, m.angle) for m in motions], axis=0)
+    radius = max(1, min(int(radius), len(path) - 1)) if len(path) > 1 else 0
+    if radius:
+        offsets = np.arange(-radius, radius + 1)
+        kernel = np.exp(-0.5 * (offsets / (radius / 2.0)) ** 2)
+        kernel /= kernel.sum()
+        # Odd reflection extrapolates the motion at the shot ends, so a pan does not ease in or out.
+        head = 2 * path[0] - path[radius:0:-1]
+        tail = 2 * path[-1] - path[-2:-radius - 2:-1]
+        padded = np.vstack([head, path, tail])
+        smoothed = np.stack([np.convolve(padded[:, axis], kernel, mode="valid") for axis in range(3)], axis=1)
+    else:
+        smoothed = path
+    corrections = smoothed - path
+    if max_shift > 0:
+        corrections[:, :2] = np.clip(corrections[:, :2], -max_shift, max_shift)
+    if max_angle_degrees > 0:
+        limit = math.radians(max_angle_degrees)
+        corrections[:, 2] = np.clip(corrections[:, 2], -limit, limit)
+    return corrections
+
+
+def write_transforms(path: Path, corrections: np.ndarray) -> None:
+    """Write absolute corrections in libvidstab's plain transform format (frame x y alpha zoom extra).
+
+    vidstabtransform shifts a frame by +x/+y and rotates it by -alpha in OpenCV's orientation.
+    """
+    lines = ["# ARP camera-path corrections for vidstabtransform relative=0"]
+    lines += [f"{index} {x:.6f} {y:.6f} {-angle:.9f} 0 0" for index, (x, y, angle) in enumerate(corrections)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def warp_pix_fmt(pix_fmt: str) -> str:
+    # libvidstab is 8-bit only and its 4:2:2 path corrupts frames (rows of misplaced tiles), so it
+    # always warps full-resolution 4:4:4 (or grey) and the encoder converts back afterwards.
+    return "gray" if pix_fmt.startswith("gray") else "yuv444p"
 
 
 def probe_streams(ffmpeg: str, source: Path) -> dict[str, Any]:
@@ -210,56 +370,49 @@ def stabilize_shot(
     fps: float,
     args: argparse.Namespace,
     pix_fmt: str,
+    frame_size: tuple[int, int],
 ) -> Path:
     frames = max(1, end - start)
     smoothing = min(max(1, int(args.smoothing)), max(1, (frames - 1) // 2))
     transform_name = f"shot_{index:04d}.trf"
     chunk = work_dir / f"shot_{index:04d}.mkv"
-    trim = f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,format={pix_fmt}"
-    detect = (
-        f"{trim},vidstabdetect=result='{filter_path(transform_name)}':"
-        "shakiness=5:accuracy=15:stepsize=6:mincontrast=0.08"
-    )
-    run(
-        [ffmpeg, "-hide_banner", "-y", "-i", str(source), "-map", "0:v:0", "-vf", detect, "-an", "-f", "null", "-"],
-        cwd=work_dir,
-        label=f"Shot {index + 1}: analysing frames {start}-{end - 1}",
-    )
-
-    max_shift = -1 if int(args.max_shift) <= 0 else int(args.max_shift)
-    max_angle = -1.0 if float(args.max_angle) <= 0 else math.radians(float(args.max_angle))
-    transform = (
-        f"{trim},vidstabtransform=input='{filter_path(transform_name)}':smoothing={smoothing}:"
-        f"maxshift={max_shift}:maxangle={max_angle:.8f}:crop=black:relative=1:"
-        f"optzoom=0:zoom={float(args.zoom):.4f}:interpol=bicubic:debug=1,"
-        f"fps={fps:.10f},setsar=1"
-    )
-    motion_report = work_dir / "global_motions.trf"
-    motion_report.unlink(missing_ok=True)
-    command = [
-        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(source), "-map", "0:v:0", "-vf", transform,
+    trim = f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS"
+    encode = [
         "-an", "-fps_mode", "cfr", "-r", f"{fps:.10f}",
         *encoder_args(args.intermediate_profile, pix_fmt), *container_args(str(chunk), args.intermediate_profile), str(chunk),
     ]
-    run(command, cwd=work_dir, label=f"Shot {index + 1}: stabilizing {frames} frames")
-    unreliable = unreliable_motion_report(motion_report, frames)
-    if unreliable:
+
+    print(f"Shot {index + 1}: tracking camera motion over frames {start}-{end - 1}", flush=True)
+    motions = track_camera_motion(ffmpeg, source, start, end, *frame_size)
+    unreliable = sum(1 for motion in motions[1:] if not motion.reliable)
+    if len(motions) > 1 and unreliable > MAX_UNRELIABLE_FRACTION * (len(motions) - 1):
         print(
-            f"Shot {index + 1}: motion tracking is unreliable ({unreliable}); "
+            f"Shot {index + 1}: camera motion could not be tracked on {unreliable} of {len(motions) - 1} frames; "
             "preserving the original shot instead of applying false camera movement.",
             flush=True,
         )
-        passthrough = f"{trim},fps={fps:.10f},setsar=1"
         run(
-            [
-                ffmpeg, "-hide_banner", "-y", "-i", str(source), "-map", "0:v:0", "-vf", passthrough,
-                "-an", "-fps_mode", "cfr", "-r", f"{fps:.10f}",
-                *encoder_args(args.intermediate_profile, pix_fmt),
-                *container_args(str(chunk), args.intermediate_profile), str(chunk),
-            ],
+            [ffmpeg, "-hide_banner", "-y", "-i", str(source), "-map", "0:v:0", "-vf", f"{trim},format={pix_fmt},fps={fps:.10f},setsar=1", *encode],
             cwd=work_dir,
             label=f"Shot {index + 1}: writing safe unstabilized fallback",
         )
+        return chunk
+    if unreliable:
+        print(f"Shot {index + 1}: {unreliable} untrackable frame(s) bridged from their neighbours.", flush=True)
+
+    corrections = smooth_corrections(repair_unreliable(motions), smoothing, int(args.max_shift), float(args.max_angle))
+    write_transforms(work_dir / transform_name, corrections)
+    transform = (
+        f"{trim},format={warp_pix_fmt(pix_fmt)},"
+        f"vidstabtransform=input='{filter_path(transform_name)}':relative=0:smoothing=0:crop=black:"
+        f"optzoom=0:zoom={float(args.zoom):.4f}:interpol=bicubic,"
+        f"format={pix_fmt},fps={fps:.10f},setsar=1"
+    )
+    run(
+        [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(source), "-map", "0:v:0", "-vf", transform, *encode],
+        cwd=work_dir,
+        label=f"Shot {index + 1}: stabilizing {frames} frames",
+    )
     return chunk
 
 
@@ -385,7 +538,7 @@ def main_with_args(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix=f"{aid.source_word(source.name)}_", dir=cache_root) as temp_text:
         work_dir = Path(temp_text)
         chunks = [
-            stabilize_shot(ffmpeg, source, work_dir, index, start, end, info.fps, args, pix_fmt)
+            stabilize_shot(ffmpeg, source, work_dir, index, start, end, info.fps, args, pix_fmt, (int(info.width), int(info.height)))
             for index, (start, end) in enumerate(shots)
         ]
         concat_chunks(ffmpeg, source, chunks, output, work_dir, bool(streams["has_audio"]))
