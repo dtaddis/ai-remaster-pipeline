@@ -82,7 +82,7 @@ const FIELD_DESCRIPTIONS = {
   'stabilize.max_shift':
     'Caps horizontal and vertical correction at this many source pixels. Use 0 for no cap. The default prevents a bad match from making a very large jump.',
   'stabilize.max_angle':
-    'Caps rotational correction in degrees. Use 0 for no cap. Three degrees is enough for the stronger weave measured in the Berlin test without allowing extreme rotations.',
+    'Caps rotational correction in degrees. Use 0 for no cap. Three degrees covers strong gate weave in archival scans without allowing extreme rotations.',
   'stabilize.zoom':
     'Fixed safety crop used to hide transformed edges. Larger values reduce edge exposure but discard more of the frame. ARP deliberately avoids automatic zoom so the framing cannot pulse or unexpectedly crop far beyond this value.',
   'stabilize.scene_aware':
