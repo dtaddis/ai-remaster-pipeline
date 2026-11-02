@@ -136,7 +136,7 @@ $dialog.Filter = '{filter_text}'
         filter_text = (
             "ARP project files (*.arpp)|*.arpp|All files (*.*)|*.*"
             if kind == "project_open"
-            else "Media/workflow files (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.png;*.jpg;*.jpeg;*.json;*.csv)|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.png;*.jpg;*.jpeg;*.json;*.csv|All files (*.*)|*.*"
+            else "Media/workflow files (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.mxf;*.png;*.jpg;*.jpeg;*.json;*.csv)|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.mxf;*.png;*.jpg;*.jpeg;*.json;*.csv|All files (*.*)|*.*"
         )
         script = f"""
 {owner_script}
@@ -181,7 +181,7 @@ $dialog = New-Object System.Windows.Forms.OpenFileDialog
 $dialog.InitialDirectory = '{initial_text}'
 $dialog.FileName = '{initial_file}'
 $dialog.Multiselect = $true
-$dialog.Filter = 'Video or image files (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.png;*.bmp;*.jpg;*.jpeg;*.dpx;*.webp;*.tif;*.tiff)|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.png;*.bmp;*.jpg;*.jpeg;*.dpx;*.webp;*.tif;*.tiff|All files (*.*)|*.*'
+$dialog.Filter = 'Video or image files (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.mxf;*.png;*.bmp;*.jpg;*.jpeg;*.dpx;*.webp;*.tif;*.tiff)|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.mxf;*.png;*.bmp;*.jpg;*.jpeg;*.dpx;*.webp;*.tif;*.tiff|All files (*.*)|*.*'
 try {{
     if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{
         [Console]::Out.Write(($dialog.FileNames | ConvertTo-Json -Compress))
@@ -275,12 +275,12 @@ def browse_source_paths_linux(initial: Path) -> list[str]:
         command = [
             "zenity", "--file-selection", "--multiple", "--separator=\n",
             f"--filename={str(initial_dir) + os.sep}",
-            "--file-filter=Video and images | *.mp4 *.mov *.mkv *.avi *.webm *.m4v *.png *.bmp *.jpg *.jpeg *.dpx *.webp *.tif *.tiff",
+            "--file-filter=Video and images | *.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mxf *.png *.bmp *.jpg *.jpeg *.dpx *.webp *.tif *.tiff",
         ]
     elif shutil.which("kdialog"):
         command = [
             "kdialog", "--getopenfilename", str(initial_dir),
-            "Video and images (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.png *.bmp *.jpg *.jpeg *.dpx *.webp *.tif *.tiff)",
+            "Video and images (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mxf *.png *.bmp *.jpg *.jpeg *.dpx *.webp *.tif *.tiff)",
             "--multiple", "--separate-output",
         ]
     else:

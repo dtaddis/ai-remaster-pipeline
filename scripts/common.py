@@ -330,7 +330,7 @@ def replace_unless_identical(partial: Path, target: Path, label: str | None = No
     replace_with_retry(partial, target, label)
 
 
-VIDEO_SUFFIXES = {".mkv", ".mp4", ".mov", ".webm", ".avi"}
+VIDEO_SUFFIXES = {".mkv", ".mp4", ".mov", ".webm", ".avi", ".mxf"}
 
 
 def same_video_frames(first: Path, second: Path) -> bool:

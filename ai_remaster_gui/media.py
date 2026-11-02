@@ -1078,7 +1078,7 @@ def trim_source_section(
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix(output.suffix + ".partial" + output.suffix)
-    has_audio = source_has_audio_stream(ffmpeg, source)
+    audio_channels = source_audio_channels(ffmpeg, source)
     command = [
         ffmpeg,
         "-y",
@@ -1110,9 +1110,14 @@ def trim_source_section(
         *intermediate_container_args(str(partial), settings.get("cloud", {}).get("intermediate_format", "high")),
         str(partial),
     ]
-    if has_audio:
+    if audio_channels:
         profile = str(settings.get("cloud", {}).get("intermediate_format", "high") or "high").lower()
         audio_args = ["-af", "asetpts=PTS-STARTPTS", *intermediate_audio_codec_args(profile, bitrate="320k")]
+        if "libopus" in audio_args:
+            # Opus tops out at 256 kb/s per channel, so mono tracks need a lower rate than 320k.
+            for index, channels in enumerate(audio_channels):
+                if channels == 1:
+                    audio_args += [f"-b:a:{index}", "256k"]
         command[command.index("-sn"):command.index("-sn")] = audio_args
     label = f"Trimming source section ({format_timecode(duration)})"
     if progress:
@@ -1206,7 +1211,8 @@ def source_section_timing(ffmpeg: str, output: Path) -> dict[str, float | None]:
     first_pts = float(packets[0]["pts_time"]) if packets and packets[0].get("pts_time") is not None else _optional_float(stream.get("start_time"))
     return {"first_pts": first_pts, "duration": _optional_float(stream.get("duration"))}
 
-def source_has_audio_stream(ffmpeg: str, source: Path) -> bool:
+def source_audio_channels(ffmpeg: str, source: Path) -> list[int]:
+    """Channel count of each audio stream (broadcast MXF carries one mono track per channel)."""
     try:
         ffprobe = ffprobe_for_ffmpeg(ffmpeg)
         result = subprocess.run(
@@ -1215,9 +1221,9 @@ def source_has_audio_stream(ffmpeg: str, source: Path) -> bool:
                 "-v",
                 "error",
                 "-select_streams",
-                "a:0",
+                "a",
                 "-show_entries",
-                "stream=index",
+                "stream=channels",
                 "-of",
                 "json",
                 str(source),
@@ -1226,9 +1232,10 @@ def source_has_audio_stream(ffmpeg: str, source: Path) -> bool:
             capture_output=True,
             text=True,
         )
-        return bool(json.loads(result.stdout or "{}").get("streams"))
+        streams = json.loads(result.stdout or "{}").get("streams") or []
+        return [int(stream.get("channels") or 2) for stream in streams]
     except Exception:
-        return True
+        return [2]
 
 def ffprobe_for_ffmpeg(ffmpeg: str) -> str:
     path = Path(ffmpeg)
