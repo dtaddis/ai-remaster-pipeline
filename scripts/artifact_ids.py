@@ -294,7 +294,8 @@ def stabilize_identity(
         "min_shot_seconds": float(min_shot_seconds),
         "scene_aware": bool(scene_aware),
         "cut_detection": "hard_cuts_only_v1",
-        "motion_guard": "global_outlier_v1",
+        "motion_model": "persistent_tracks_v1",
+        "warp_format": "yuv444p_v1",
         "audio_mux": "preserve_video_v1",
         "intermediate_profile": str(intermediate_profile),
     }
