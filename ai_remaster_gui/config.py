@@ -18,7 +18,7 @@ MEDIA_CLIP_DIR = ROOT / ".cache" / "media_clips"
 SOURCE_PLAYBACK_DIR = ROOT / ".cache" / "source_playback"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mxf"}
 IMAGE_EXTS = {".png", ".bmp", ".jpg", ".jpeg", ".dpx", ".webp", ".tif", ".tiff"}
 TEXT_EXTS = {".csv", ".json", ".txt", ".log", ".md"}
 
