@@ -409,7 +409,14 @@ def resumable_hf_download(repo: str, filename: str, cache_root: Path, total_size
     large model could never finish on a slower line. The partial is kept as <file>.incomplete in
     ARP's cache, which report_hf_download_progress watches, and survives restarts of ARP too.
     """
-    import httpx
+    try:
+        import httpx
+    except ModuleNotFoundError as exc:
+        if exc.name != "httpx":
+            raise
+        print("Installing httpx for resumable model downloads.", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "httpx"], check=True)
+        import httpx
     from huggingface_hub import hf_hub_url
     from huggingface_hub.utils import build_hf_headers
 

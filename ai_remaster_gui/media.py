@@ -890,12 +890,18 @@ def generate_video_previews(source: Path, target_dir: Path, progress: Callable[[
     if not ffmpeg:
         raise RuntimeError("Run install_windows.bat to install local FFmpeg for source previews.")
     target_dir.mkdir(parents=True, exist_ok=True)
+    metrics = video_metrics(source)
+    duration = metrics.get("duration") or duration
     if duration and duration > 45:
         positions = [0, min(10, duration * 0.08), min(30, duration * 0.18)]
     elif duration and duration > 0:
         positions = [0, duration * 0.33, duration * 0.66]
     else:
         positions = [0, 10, 30]
+    if fps := metrics.get("fps"):
+        # Seek just before the selected frame so an input timestamp rounded down
+        # by the container still lands on that frame, including single-frame clips.
+        positions = [max(0, int(seconds * fps) - 0.5) / fps for seconds in positions]
     for index, seconds in enumerate(positions):
         if progress:
             percent = 35 + int(((index + 1) / len(positions)) * 30)
@@ -905,11 +911,17 @@ def generate_video_previews(source: Path, target_dir: Path, progress: Callable[[
             ffmpeg,
             "-y",
             "-ss",
-            f"{seconds:.3f}",
+            f"{seconds:.6f}",
             "-i",
             str(source),
+            "-map",
+            "0:v:0",
             "-frames:v",
             "1",
+            "-pix_fmt",
+            "yuvj420p",
+            "-color_range",
+            "pc",
             "-q:v",
             "3",
             str(out),

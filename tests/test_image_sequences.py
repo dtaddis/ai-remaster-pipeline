@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ai_remaster_gui import image_sequences
+from ai_remaster_gui import image_sequences, media
 from ai_remaster_gui.media import local_tool
 
 
@@ -47,6 +47,41 @@ class ImageSequenceTests(unittest.TestCase):
 
     def test_required_image_formats_are_supported(self) -> None:
         self.assertTrue({".png", ".bmp", ".jpg", ".jpeg", ".dpx"}.issubset(image_sequences.IMAGE_EXTS))
+
+    def test_source_previews_load_single_and_short_jpg_sequences(self) -> None:
+        ffmpeg = local_tool("ffmpeg")
+        if not ffmpeg or not local_tool("ffprobe"):
+            self.skipTest("FFmpeg and ffprobe are not installed")
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(dir=image_sequences.ROOT) as tmp_text:
+            folder = Path(tmp_text)
+            images = []
+            for index in range(6):
+                frame = folder / f"frame{index:03d}.jpg"
+                Image.new("RGB", (64, 48), (index * 40, 90, 128)).save(frame)
+                images.append(frame)
+            for count in (1, 6):
+                with (
+                    self.subTest(frames=count),
+                    mock.patch.object(image_sequences, "SEQUENCE_DIR", folder / "sequences"),
+                    mock.patch.object(media, "PREVIEW_DIR", folder / "previews"),
+                    mock.patch.object(media.state, "APP", mock.Mock(log=[])),
+                ):
+                    sequence = image_sequences.prepare_image_sequence(images[:count], "24", ffmpeg)
+                    source = image_sequences.resolve(sequence["source"])
+                    info = media.ffprobe_basic_info(source)
+                    self.assertEqual(info["duration"], "0:00")
+                    signature = media.source_signature(sequence["source"])
+                    previews = media.source_previews_for_analysis(signature, info, lambda *_: None)
+                    self.assertEqual(len(previews), media.SOURCE_PREVIEW_COUNT)
+                    reds = []
+                    for preview in previews:
+                        with Image.open(image_sequences.resolve(preview)) as image:
+                            self.assertEqual(image.format, "JPEG")
+                            reds.append(image.convert("RGB").getpixel((0, 0))[0])
+                    self.assertEqual(len(set(reds)), min(count, media.SOURCE_PREVIEW_COUNT))
+                    self.assertFalse(any(" failed:" in line for line in media.state.APP.log))
 
     def test_ffmpeg_imports_dpx_sequence(self) -> None:
         ffmpeg = local_tool("ffmpeg")

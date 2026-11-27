@@ -3,6 +3,7 @@ opencv-contrib-python
 numpy
 pillow
 imageio-ffmpeg
+httpx
 pyyaml
 sam2
 scikit-image

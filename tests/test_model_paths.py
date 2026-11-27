@@ -282,6 +282,33 @@ class ResumableDownloadTests(unittest.TestCase):
         ):
             return dependency_manager.resumable_hf_download("owner/repo", "dir/model.safetensors", cache, size)
 
+    def test_existing_environment_bootstraps_missing_httpx(self) -> None:
+        import builtins
+
+        real_import = builtins.__import__
+        installed = False
+
+        def import_package(name, *args, **kwargs):
+            if name == "httpx" and not installed:
+                raise ModuleNotFoundError(name="httpx")
+            return real_import(name, *args, **kwargs)
+
+        def install(*_args, **_kwargs):
+            nonlocal installed
+            installed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            target = cache / "arp-downloads" / "owner--repo" / "model"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"data")
+            with (
+                mock.patch("builtins.__import__", side_effect=import_package),
+                mock.patch.object(dependency_manager.subprocess, "run", side_effect=install) as pip,
+            ):
+                self.assertEqual(dependency_manager.resumable_hf_download("owner/repo", "model", cache, 4), target)
+            pip.assert_called_once_with([sys.executable, "-m", "pip", "install", "httpx"], check=True)
+
     def test_dropped_connections_resume_where_they_stopped(self) -> None:
         data = bytes(range(256)) * 40
         hub = _DroppingHub(data, per_connection=3000)
