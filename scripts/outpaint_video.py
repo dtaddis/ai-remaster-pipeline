@@ -569,6 +569,42 @@ def extract_last_frame_as_guide(previous_raw: Path, chunk_dir: Path) -> Path:
     return target
 
 
+def extract_handoff_frame_as_guide(previous_raw: Path, chunk_dir: Path, frame_index: int) -> Path:
+    """Extract the previous chunk's frame that shows the same source frame as this chunk's frame 0.
+
+    Chunks overlap, so the previous chunk's LAST frame is several source frames after this
+    chunk's first frame.  Used as the frame-0 start guide, that last frame gave LTX margins from
+    one moment while the film band (the IC guide video) showed another, so frame 0 came out as a
+    mix of two frames.  The overlap's first frame (index start - previous_start in the previous
+    raw) is the frame that really lines up.  Frames are decoded in order up to the index so the
+    pick is exact (container seeking can land a frame or two off).
+    """
+    import cv2
+
+    target = chunk_dir / f"guide_handoff_{safe_stem(previous_raw.name)}_f{int(frame_index):05d}.png"
+    if target.exists() and target.stat().st_mtime_ns >= previous_raw.stat().st_mtime_ns:
+        return target
+    cap = cv2.VideoCapture(str(previous_raw))
+    frame = None
+    ok = False
+    for _ in range(int(frame_index) + 1):
+        ok, frame = cap.read()
+        if not ok:
+            break
+    cap.release()
+    if not ok or frame is None:
+        raise RuntimeError(f"Could not extract frame {frame_index} from previous chunk: {previous_raw}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Same pixel-preserving rule as extract_last_frame_as_guide: the file is fingerprinted.
+    if target.exists():
+        existing = cv2.imread(str(target), cv2.IMREAD_UNCHANGED)
+        if existing is not None and existing.shape == frame.shape and existing.dtype == frame.dtype and bool((existing == frame).all()):
+            return target
+    if not cv2.imwrite(str(target), frame):
+        raise RuntimeError(f"Could not write previous-chunk hand-off guide frame: {target}")
+    return target
+
+
 def set_widget_if_node(workflow: dict[str, Any], node_id: str | None, widget: str | int, value: Any) -> None:
     if not node_id:
         return
@@ -3981,6 +4017,31 @@ def main() -> int:
                     raw_chunks.append(chunk_raw)
                     effective_ranges.append((chunk_index, start_frame, end_frame))
                     continue
+                # The start guide must show the source frame this chunk starts on: the frame where the
+                # overlap with the previous chunk begins, not the previous chunk's last frame (which is
+                # overlap-1 frames later). A chunk already rendered with the old last-frame guide is
+                # still reused, so fixing this does not re-render every finished chunk; any chunk that
+                # renders from now on gets the matching frame.
+                if auto_guide and previous_raw is not None and effective_ranges and not uses_masked_pass(args):
+                    _, previous_start, previous_end = effective_ranges[-1]
+                    handoff_index = start_frame - previous_start
+                    if 0 <= handoff_index < (previous_end - previous_start) - 1:
+                        legacy_reusable = not args.force and resumable_output(chunk_raw, chunk_sig, video_like=chunk_prepared)
+                        if legacy_reusable:
+                            print(f"Chunk {chunk_index + 1}: rendered earlier with chunk {chunk_index}'s last frame as its start guide; reusing it", flush=True)
+                        else:
+                            try:
+                                handoff_guide = extract_handoff_frame_as_guide(previous_raw, chunk_dir, handoff_index)
+                            except Exception as exc:
+                                print(f"Warning: could not extract the hand-off frame from chunk {chunk_index}; using its last frame: {exc}", flush=True)
+                            else:
+                                guide_image = handoff_guide
+                                chunk_sig = raw_signature(args, workflow_path, chunk_prepared, chunk_seed, chunk_prompt_suffix, chunk_negative_suffix, guide_image, extra_guides, auto_guide)
+                                chunk_sig["auto_guide_previous_frame"] = handoff_index
+                                if chunk_mask_digest:
+                                    chunk_sig["frame_masks_digest"] = chunk_mask_digest
+                                    chunk_sig["frame_mask_mode"] = FRAME_MASK_MODE
+                                print(f"Chunk {chunk_index + 1}: start guide = chunk {chunk_index} frame {handoff_index} (source frame {start_frame}, this chunk's frame 0)", flush=True)
                 if not args.force and resumable_output(chunk_raw, chunk_sig, video_like=chunk_prepared):
                     print(f"Reuse raw Comfy chunk: {chunk_raw}", flush=True)
                     check = patch_check_masks(chunk_patch_masks(
