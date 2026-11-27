@@ -5711,6 +5711,34 @@ class GuiSmokeTests(unittest.TestCase):
             self.assertNotEqual(changed_fingerprint["sha256"], before["sha256"])
             self.assertFalse(common.signature_matches(next_chunk, {"guide_fingerprint": changed_fingerprint}))
 
+    def test_handoff_start_guide_is_the_overlap_start_frame_not_the_last(self) -> None:
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp_text:
+            folder = Path(tmp_text)
+            previous_raw = folder / "raw_0000.mkv"
+            frames = [np.full((16, 16, 3), value, dtype=np.uint8) for value in (10, 40, 70, 100, 130)]
+            writer = cv2.VideoWriter(str(previous_raw), cv2.VideoWriter_fourcc(*"FFV1"), 24, (16, 16))
+            for frame in frames:
+                writer.write(frame)
+            writer.release()
+
+            # A 5-frame chunk followed by one that starts 3 frames in: the hand-off is frame 3.
+            guide = outpaint_video.extract_handoff_frame_as_guide(previous_raw, folder, 3)
+            self.assertEqual(int(cv2.imread(str(guide))[8, 8, 0]), 100)
+            last = outpaint_video.extract_last_frame_as_guide(previous_raw, folder)
+            self.assertEqual(int(cv2.imread(str(last))[8, 8, 0]), 130)
+
+            # Unchanged pixels keep the file (and so the resume fingerprint) as it was.
+            before = common.file_fingerprint(guide)
+            os.utime(previous_raw, ns=(guide.stat().st_mtime_ns + 1_000_000_000,) * 2)
+            again = outpaint_video.extract_handoff_frame_as_guide(previous_raw, folder, 3)
+            self.assertEqual(common.file_fingerprint(again), before)
+
+            with self.assertRaises(RuntimeError):
+                outpaint_video.extract_handoff_frame_as_guide(previous_raw, folder, 9)
+
     def test_openai_reference_command_requires_key_and_uses_selected_model(self) -> None:
         with tempfile.TemporaryDirectory(dir=app.ROOT) as tmp_text:
             folder = Path(tmp_text)

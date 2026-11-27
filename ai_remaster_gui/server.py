@@ -3861,6 +3861,12 @@ def outpaint_chunks_state(settings: dict) -> dict:
             "guides": guides,
             "auto_start_guide_available": bool(previous_raw and previous_raw.exists()),
             "auto_start_guide_source_index": chunk_index - 1 if previous_raw and previous_raw.exists() else None,
+            # The previous chunk's frame that shows this chunk's first source frame (where the
+            # overlap starts): the frame outpaint_video.py hands over as the start guide.
+            "auto_start_guide_frame": (
+                int(row["start_frame"]) - int(rows[chunk_index - 1]["start_frame"])
+                if chunk_index > 0 and (chunk_index - 1) < len(rows) else None
+            ),
             "source_start_preview": "",
             "source_middle_preview": "",
             "source_end_preview": "",
@@ -3879,7 +3885,14 @@ def outpaint_chunk_preview(settings: dict, chunk_index: int, kind: str, position
     if row is None:
         raise IndexError(f"Outpaint chunk not found: {chunk_index + 1}")
 
-    position = position if position in {"start", "middle", "end"} else "middle"
+    # "handoff:<n>" = frame n of this chunk's raw render (the start guide the next chunk gets).
+    handoff_frame = None
+    if kind == "raw" and position.startswith("handoff:"):
+        try:
+            handoff_frame = max(0, int(position.split(":", 1)[1]))
+        except ValueError:
+            handoff_frame = None
+    position = position if position in {"start", "middle", "end"} else ("end" if handoff_frame is not None else "middle")
     fps = max(1.0, float(row.get("fps", 24) or 24))
     start_seconds = float(row.get("start", 0.0) or 0.0)
     end_seconds = float(row.get("end", start_seconds) or start_seconds)
@@ -3915,6 +3928,10 @@ def outpaint_chunk_preview(settings: dict, chunk_index: int, kind: str, position
             raw_offset = max(0.0, raw_duration - (1.0 / raw_fps)) if raw_is_chunk else start_seconds + offset
         else:
             raw_offset = raw_duration / 2 if raw_is_chunk else start_seconds + offset
+        if handoff_frame is not None and raw_is_chunk:
+            # Mid-frame time so the seek lands on exactly that frame.
+            raw_offset = min(max(0.0, raw_duration - 0.5 / raw_fps), (handoff_frame + 0.5) / raw_fps)
+            position = f"handoff{handoff_frame}"
         try:
             raw_identity = f"{raw.stat().st_mtime_ns}_{raw.stat().st_size}"
         except OSError:

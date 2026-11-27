@@ -164,7 +164,14 @@ function autoStartGuideCard(row, visible) {
   const idx = Number(row.index);
   const sourceIndex = Number(row.auto_start_guide_source_index);
   const maxFrame = Math.max(0, Number(row.length_frames || 1) - 1);
-  const title = `Last outpainted frame from Chunk ${sourceIndex + 1}`;
+  // The previous chunk's frame that shows this chunk's first source frame (the overlap start),
+  // which is what the render hands over, not the previous chunk's last frame.
+  const handoff = Number.isFinite(Number(row.auto_start_guide_frame)) && row.auto_start_guide_frame !== null
+    ? Number(row.auto_start_guide_frame) : null;
+  const thumbPosition = handoff === null ? 'end' : `handoff:${handoff}`;
+  const title = handoff === null
+    ? `Last outpainted frame from Chunk ${sourceIndex + 1}`
+    : `Chunk ${sourceIndex + 1} frame ${handoff}: the same source frame as this chunk's frame 0`;
   return `
     <div id="autoStartGuide_${idx}" class="chunk-guide guide-frame-card auto-start-guide-card${visible ? '' : ' hidden'}">
       <div>
@@ -174,17 +181,19 @@ function autoStartGuideCard(row, visible) {
             data-outpaint-thumb="true"
             data-chunk-index="${sourceIndex}"
             data-thumb-kind="raw"
-            data-thumb-position="end"
+            data-thumb-position="${esc(thumbPosition)}"
             title="${esc(title)}">
           <span class="anchor-badge">Auto</span>
-          <figcaption>Previous chunk end frame</figcaption>
+          <figcaption>${handoff === null ? 'Previous chunk end frame' : `Chunk ${sourceIndex + 1} frame ${handoff} (overlap start)`}</figcaption>
         </figure>
       </div>
       <div>
         <label>Frame: ${esc(guideFrameLabel(0, maxFrame))}</label>
         <p class="shot-time">${outpaintUsesMaskedModel()
           ? `Continues from the finished frames this chunk shares with Chunk ${sourceIndex + 1}.`
-          : `Uses the last rendered frame from Chunk ${sourceIndex + 1}.`}</p>
+          : (handoff === null
+            ? `Uses the last rendered frame from Chunk ${sourceIndex + 1}.`
+            : `Uses Chunk ${sourceIndex + 1}'s rendered frame ${handoff}, the same source frame this chunk starts on.`)}</p>
       </div>
     </div>
   `;
