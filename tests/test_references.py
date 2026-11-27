@@ -35,6 +35,52 @@ class ReferenceScrubTests(unittest.TestCase):
         self.assertEqual(views["shots_manifest"], loaded_text)
         self.assertEqual(views["shots"], [{"manifest": loaded_text}])
 
+    def test_last_shot_can_recover_frames_and_repeated_splits_keep_coverage(self) -> None:
+        with tempfile.TemporaryDirectory(dir=references.ROOT) as tmp_text:
+            folder = Path(tmp_text)
+            source = folder / "source.mkv"
+            source.touch()
+            manifest = folder / "shots.csv"
+            write_manifest_details(
+                manifest, references.rel(source), ["start_frame", "end_frame", "end"],
+                [{"start_frame": "0", "end_frame": "65", "end": "2.600"}],
+            )
+            manifest_text = references.rel(manifest)
+            with (
+                mock.patch.object(state, "APP", SimpleNamespace(log=[], settings={"references": {}})),
+                mock.patch.object(references, "manifest_fps", return_value=25.0),
+                mock.patch.object(references, "video_metrics", return_value={"frames": 65}),
+            ):
+                references.update_shot_boundary(manifest_text, 0, "end", 0, frame=56)
+                row = references.shot_rows(manifest_text, include_previews=True, generate_previews=False)[0]
+                self.assertEqual(row["end_boundary_frame"], 56)
+                self.assertEqual(row["end_boundary_max_frame"], 65)
+                references.update_shot_boundary(manifest_text, 0, "end", 0, frame=57)
+                self.assertEqual(read_manifest(manifest)[0]["end_frame"], "57")
+                references.update_shot_boundary(manifest_text, 0, "end", 0, frame=66)
+                self.assertEqual(read_manifest(manifest)[0]["end_frame"], "65")
+
+                for index in (0, 1, 2, 3, 4, 5):
+                    references.split_manifest_shot(manifest_text, index)
+                    spans = [(int(row["start_frame"]), int(row["end_frame"])) for row in read_manifest(manifest)]
+                    self.assertEqual([0, *(end for _, end in spans)], [*(start for start, _ in spans), 65])
+                    self.assertEqual(sum(end - start for start, end in spans), 65)
+
+                with self.assertRaisesRegex(RuntimeError, "too short to split"):
+                    references.split_manifest_shot(manifest_text, 5)
+
+    def test_time_only_manifest_sets_end_slider_from_following_shot(self) -> None:
+        with tempfile.TemporaryDirectory(dir=references.ROOT) as tmp_text:
+            manifest = Path(tmp_text) / "shots.csv"
+            write_manifest_details(manifest, "", ["end"], [{"end": "0.5"}, {"end": "1.0"}])
+            with mock.patch.object(state, "APP", SimpleNamespace(log=[], settings={"references": {}})):
+                rows = references.shot_rows(references.rel(manifest))
+                self.assertEqual(rows[0]["end_boundary_max_frame"], 23)
+                references.update_shot_boundary(references.rel(manifest), 0, "end", 0, frame=13)
+            self.assertEqual([(row["start_frame"], row["end_frame"]) for row in read_manifest(manifest)], [
+                ("0", "13"), ("13", "24"),
+            ])
+
     def test_extract_reference_frame_persists_selected_frame(self) -> None:
         previous_app = state.APP
         state.APP = SimpleNamespace(log=[], settings={"references": {}})

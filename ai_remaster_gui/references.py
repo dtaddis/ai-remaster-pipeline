@@ -14,7 +14,7 @@ from . import state
 from .config import IMAGE_EXTS, PREVIEW_DIR, QWEN_IMAGE_EDIT_MODEL, REFERENCE_PROMPT, REFERENCE_PROMPT_SUFFIX, ROOT, SCRIPTS, comfy_output_root_for, current_config
 from .file_dialogs import browse_path
 from .manifests import manifest_source_video, read_manifest, read_manifest_details, update_manifest_row, write_manifest_details
-from .media import extract_video_frame_at, extract_video_frame_at_frame, ffprobe_info, local_tool, safe_preview_name
+from .media import extract_video_frame_at, extract_video_frame_at_frame, ffprobe_info, local_tool, safe_preview_name, video_metrics
 from .naming import manifest_for_outpainted
 from .paths import format_timecode, rel, resolve, safe_stem
 from .runtime_settings import qwen_masked_workflow_for, qwen_workflow_for
@@ -105,25 +105,21 @@ def shot_rows(
     path = resolve(manifest_text)
     rows = read_manifest(path)
     fps = manifest_fps(path)
+    spans = manifest_frame_spans(rows, fps)
+    source_end = manifest_source_end_frame(manifest_source_video(path)) if include_previews and spans else None
     out: list[dict[str, object]] = []
     preview_index_set = set(preview_indices) if preview_indices is not None else None
     cached_preview_source_text = manifest_source_video(path) if include_previews and not generate_previews else ""
     cached_preview_source = resolve(cached_preview_source_text) if cached_preview_source_text else None
     cached_preview_dir = PREVIEW_DIR / "shot_scrub" / safe_preview_name(path) if cached_preview_source else None
     start = 0.0
-    start_frame = 0
     for index, row in enumerate(rows):
-        row_start_frame = optional_int(row.get("start_frame"))
-        row_end_frame = optional_int(row.get("end_frame"))
-        if row_start_frame is not None:
-            start_frame = max(0, row_start_frame)
+        start_frame, end_frame_exclusive = spans[index]
+        if optional_int(row.get("start_frame")) is not None:
             start = start_frame / fps
         end = parse_time_seconds(row.get("end", "")) or start
-        if row_end_frame is not None:
-            end_frame_exclusive = max(start_frame + 1, row_end_frame)
+        if optional_int(row.get("end_frame")) is not None:
             end = end_frame_exclusive / fps
-        else:
-            end_frame_exclusive = max(start_frame + 1, int(round(end * fps)))
         selected_frame = optional_int(row.get("selected_frame"))
         selected = (selected_frame / fps) if selected_frame is not None else selected_seconds_from_reference(row.get("source_reference", "")) or ((start + end) / 2 if end > start else start)
         selected = max(start, min(end, selected))
@@ -159,7 +155,7 @@ def shot_rows(
                 "start_frame": start_frame,
                 "end_frame": max(start_frame, end_frame_exclusive - 1),
                 "end_boundary_frame": end_frame_exclusive,
-                "next_end_boundary_frame": optional_int(rows[index + 1].get("end_frame")) if index + 1 < len(rows) else end_frame_exclusive + 1,
+                "end_boundary_max_frame": spans[index + 1][1] - 1 if index + 1 < len(rows) else max(end_frame_exclusive, source_end or 0),
                 "duration": round(max(0.0, end - start), 3),
                 "selected_time": round(selected, 3),
                 "selected_frame": selected_frame if selected_frame is not None else int(round(selected * fps)),
@@ -175,7 +171,7 @@ def shot_rows(
                 "color_reference_edited": bool(color_reference and color_reference in color_reference_versions),
                 "masked_edit_available": bool(state.APP.settings.get("references", {}).get("masked_workflow", "")),
                 "can_merge_next": index < len(rows) - 1,
-                "can_split": end - start >= 0.1,
+                "can_split": end_frame_exclusive - start_frame >= 2,
                 "can_fade_next": index < len(rows) - 1,
                 "fade_to_next": row.get("fade_to_next", "false"),
                 "crossfade_seconds": row.get("crossfade_seconds", ""),
@@ -204,7 +200,6 @@ def shot_rows(
                 except Exception:
                     item[key] = ""
         out.append(item)
-        start_frame = end_frame_exclusive
         start = end
     for item in out:
         item["cq_guide_shot_numbers"] = guide_shot_numbers(out, str(item.get("cq_guide_shots", "")), int(item["index"]))
@@ -1001,7 +996,14 @@ def regenerate_reference_image(manifest_text: str, index: int, reference_index: 
     state.APP.log.append(f"Regenerated colour reference for shot {index + 1}: {output}")
     return {"color_reference": output}
 
-def manifest_frame_spans(manifest: Path, rows: list[dict[str, str]], fps: float) -> list[tuple[int, int]]:
+def manifest_source_end_frame(source_video: str) -> int | None:
+    if not source_video:
+        return None
+    source = resolve(source_video)
+    return optional_int(video_metrics(source).get("frames")) if source.is_file() else None
+
+
+def manifest_frame_spans(rows: list[dict[str, str]], fps: float) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     start_frame = 0
     for row in rows:
@@ -1037,7 +1039,7 @@ def merge_manifest_shots(manifest_text: str, index: int) -> dict[str, str]:
         if key not in fieldnames:
             fieldnames.append(key)
     fps = manifest_fps(manifest)
-    spans = manifest_frame_spans(manifest, rows, fps)
+    spans = manifest_frame_spans(rows, fps)
     rows[index]["end"] = rows[index + 1].get("end", rows[index].get("end", ""))
     ensure_frame_fields(fieldnames)
     set_row_span(rows[index], spans[index][0], spans[index + 1][1], fps)
@@ -1067,34 +1069,26 @@ def split_manifest_shot(manifest_text: str, index: int, seconds: float | None = 
             fieldnames.append(key)
 
     fps = manifest_fps(manifest)
-    spans = manifest_frame_spans(manifest, rows, fps)
+    spans = manifest_frame_spans(rows, fps)
     start_frame, end_frame = spans[index]
-    start = start_frame / fps
-    end = end_frame / fps
-    if end <= start:
-        raise RuntimeError(f"Shot {index + 1} cannot be split because its duration is not valid.")
-
-    split_at = (start + end) / 2 if seconds is None else float(seconds)
-    split_at = max(start + 0.001, min(end - 0.001, split_at))
-    if end - start < 0.1:
+    if end_frame - start_frame < 2:
         raise RuntimeError(f"Shot {index + 1} is too short to split.")
-    split_frame = max(start_frame + 1, min(end_frame - 1, int(round(split_at * fps))))
+
+    midpoint = (start_frame + end_frame) // 2
+    requested = midpoint if seconds is None else round(seconds * fps)
+    split_frame = max(start_frame + 1, min(end_frame - 1, requested))
     split_at = split_frame / fps
 
     first = dict(rows[index])
     second = dict(rows[index])
     ensure_frame_fields(fieldnames)
-    first["start_frame"] = str(start_frame)
-    first["end_frame"] = str(split_frame)
-    first["end"] = format_timecode(split_at)
+    set_row_span(first, start_frame, split_frame, fps)
     first["source_reference"] = ""
     first["color_reference"] = ""
     first["fade_to_next"] = "false"
     first["crossfade_seconds"] = ""
     first[EXTRA_REFERENCES_FIELD] = ""
-    second["start_frame"] = str(split_frame)
-    second["end_frame"] = str(end_frame)
-    second["end"] = rows[index].get("end", "")
+    set_row_span(second, split_frame, end_frame, fps)
     second["source_reference"] = ""
     second["color_reference"] = ""
     second[EXTRA_REFERENCES_FIELD] = ""
@@ -1110,7 +1104,7 @@ def update_shot_boundary(manifest_text: str, index: int, edge: str, seconds: flo
     if index < 0 or index >= len(rows):
         raise IndexError(f"Manifest row {index} is out of range.")
     fps = manifest_fps(manifest)
-    spans = manifest_frame_spans(manifest, rows, fps)
+    spans = manifest_frame_spans(rows, fps)
     ensure_frame_fields(fieldnames)
     requested = int(frame) if frame is not None else int(round(seconds * fps))
     if edge == "start":
@@ -1123,12 +1117,15 @@ def update_shot_boundary(manifest_text: str, index: int, edge: str, seconds: flo
         set_row_span(rows[index], boundary, current_end_frame, fps)
     elif edge == "end":
         start_frame, current_end_frame = spans[index]
-        next_end_frame = spans[index + 1][1] if index + 1 < len(spans) else max(current_end_frame, requested)
-        upper = next_end_frame - 1 if index + 1 < len(spans) else max(start_frame + 1, requested)
-        boundary = max(start_frame + 1, min(upper, requested))
-        set_row_span(rows[index], start_frame, boundary, fps)
-        if index + 1 < len(rows):
+        if index + 1 < len(spans):
+            next_end_frame = spans[index + 1][1]
+            boundary = max(start_frame + 1, min(next_end_frame - 1, requested))
             set_row_span(rows[index + 1], boundary, next_end_frame, fps)
+        else:
+            source_end = manifest_source_end_frame(source_video)
+            upper = max(current_end_frame, source_end or 0)
+            boundary = max(start_frame + 1, min(upper, requested))
+        set_row_span(rows[index], start_frame, boundary, fps)
     else:
         raise RuntimeError("Boundary edge must be start or end.")
     write_manifest_details(manifest, source_video, fieldnames, rows)

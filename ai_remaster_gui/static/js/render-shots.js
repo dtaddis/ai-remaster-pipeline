@@ -462,9 +462,7 @@ function shotBoundaryCard(context) {
   const mergeButton = row.can_merge_next
     ? `<button type="button" onclick="mergeShot(${jsArg(manifest)},${idx},this)">Merge Next</button>`
     : '';
-  const splitButton = row.can_split
-    ? `<button type="button" onclick="splitShot(${jsArg(manifest)},${idx},this)">Split</button>`
-    : '';
+  const splitButton = `<button type="button" data-shot-split ${row.can_split ? '' : 'hidden'} onclick="splitShot(${jsArg(manifest)},${idx},this)">Split</button>`;
 
   return `
     <article class="shot-card" data-shot-card-mode="shots" data-shot-card-index="${idx}">
@@ -517,7 +515,7 @@ function boundaryGeometry(row, edge) {
     frame,
     displayFrame: isStart ? frame : Math.max(0, frame - 1),
     min: isStart ? Math.max(0, Number(row.previous_start_frame ?? (Number(row.start_frame || 0) - 1)) + 1) : Number(row.start_frame || 0) + 1,
-    max: isStart ? Number(row.end_boundary_frame || (Number(row.end_frame || 0) + 1)) - 1 : Number(row.next_end_boundary_frame ?? (frame + 1)) - 1,
+    max: isStart ? Number(row.end_boundary_frame || (Number(row.end_frame || 0) + 1)) - 1 : Number(row.end_boundary_max_frame ?? frame),
     label: isStart ? 'Start' : 'End',
   };
 }
@@ -763,6 +761,8 @@ function patchShotBoundaryCard(manifest, row) {
   if (!card) return false;
   const time = card.querySelector('.shot-time');
   if (time) time.textContent = `${row.start_label} to ${row.end_label}`;
+  const splitButton = card.querySelector('[data-shot-split]');
+  if (splitButton) splitButton.hidden = !row.can_split;
   const frames = shotThumbFrames(row);
   for (const edge of ['start', 'end']) {
     const geometry = boundaryGeometry(row, edge);

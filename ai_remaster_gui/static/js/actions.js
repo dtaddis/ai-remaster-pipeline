@@ -1371,40 +1371,42 @@ function restoreShotActionButton(button) {
 
 async function mergeShot(manifest, index, button = null) {
   if (!confirm('Merge this shot with the next one and use the same reference?')) return;
-
-  const snap = captureScrollState();
-  markShotActionBusy(button, 'Merging...');
-  const result = await postJson('/api/shot-merge', { manifest, index });
-  if (!result.ok) {
-    restoreShotActionButton(button);
-    return alert(result.error || 'Could not merge shots');
-  }
-
-  await redrawWithState(result.state, snap, true);
+  await editShotStructure('/api/shot-merge', manifest, index, button, 'Merging...', 'Could not merge shots');
 }
 
 async function splitShot(manifest, index, button = null) {
   if (!confirm('Split this shot at its midpoint? Existing generated references for the two halves will be cleared.')) return;
-
-  const snap = captureScrollState();
-  markShotActionBusy(button, 'Splitting...');
-  const result = await postJson('/api/shot-split', { manifest, index });
-  if (!result.ok) {
-    restoreShotActionButton(button);
-    return alert(result.error || 'Could not split shot');
-  }
-
-  await redrawWithState(result.state, snap, true);
+  await editShotStructure('/api/shot-split', manifest, index, button, 'Splitting...', 'Could not split shot');
 }
 
-// Boundary saves run strictly in order: rapid nudges or quick successive drags must not
-// let an older response overwrite a newer edit.
+let shotStructureEditPending = false;
 let shotBoundarySaveChain = Promise.resolve();
 
+async function editShotStructure(path, manifest, index, button, label, errorMessage) {
+  if (shotStructureEditPending) return;
+  shotStructureEditPending = true;
+  const snap = captureScrollState();
+  markShotActionBusy(button, label);
+  try {
+    // Row indices change after a split or merge. Finish older boundary edits first.
+    await shotBoundarySaveChain;
+    const result = await postJson(path, { manifest, index });
+    if (!result.ok) return alert(result.error || errorMessage);
+    await redrawWithState(result.state, snap, true);
+  } catch (error) {
+    alert(error.message || errorMessage);
+  } finally {
+    shotStructureEditPending = false;
+    restoreShotActionButton(button);
+  }
+}
+
 function setShotBoundary(manifest, index, edge, frame) {
+  if (shotStructureEditPending) return;
   shotBoundarySavesInFlight += 1;
   shotBoundarySaveChain = shotBoundarySaveChain
     .then(() => saveShotBoundary(manifest, index, edge, frame))
+    .catch(error => alert(error.message || 'Could not update shot boundary'))
     .finally(() => { shotBoundarySavesInFlight -= 1; });
   return shotBoundarySaveChain;
 }
@@ -1511,6 +1513,7 @@ async function saveShotCqAnchor(manifest, index, chunk) {
 }
 
 function nudgeShotBoundary(manifest, index, edge, frames) {
+  if (shotStructureEditPending) return;
   // Nudge from the slider's live value, not the last server response, so several quick
   // clicks accumulate instead of all resolving to the same frame.
   const input = document.getElementById(`shotBoundaryRange_${edge}_${index}`);
