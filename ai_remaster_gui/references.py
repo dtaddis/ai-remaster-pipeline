@@ -179,6 +179,7 @@ def shot_rows(
                 "cq_luma_only": row.get("cq_luma_only", ""),
                 "cq_skip": row.get("cq_skip", ""),
                 "ltx_lora_strength": row.get("ltx_lora_strength", ""),
+                "colour_method": row.get(SHOT_COLOUR_METHOD_FIELD, ""),
                 "cq_guide_shots": row.get("cq_guide_shots", ""),
                 "cq_anchor_chunk": row.get("cq_anchor_chunk", ""),
                 "prompt": row.get("prompt", ""),
@@ -440,6 +441,32 @@ def set_reference_colour(manifest_text: str, index: int, reference_index: int, c
     _write_reference_row(manifest, source_video, fieldnames, rows, index)
 
 LTX_SHOT_STRENGTH_LIMITS = {"ltx_lora_strength": (0.0, 1.5)}
+# A shot's own colourisation method (scripts/colorize_video.py COLOUR_METHOD_FIELD); '' follows the Colour tab.
+SHOT_COLOUR_METHOD_FIELD = "colour_method"
+SHOT_COLOUR_METHODS = ("deepexemplar", "colormnet", "cmnet2", "ltx", "openai")
+
+
+def update_shot_colour_method(manifest_text: str, index: int, raw: str) -> dict[str, str]:
+    """A shot's own colour method, for a shot the project's method leaves grey or washed out."""
+    value = str(raw or "").strip().lower()
+    if value and value not in SHOT_COLOUR_METHODS:
+        raise ValueError(f"Unknown colour method: {raw}")
+    update_manifest_row(resolve(manifest_text), index, {SHOT_COLOUR_METHOD_FIELD: value})
+    return {SHOT_COLOUR_METHOD_FIELD: value}
+
+
+def shot_colour_methods(manifest_text: str, project_method: str) -> list[str]:
+    """The other methods the project's shots ask for, in first-use order (each needs its own settings)."""
+    path = resolve(manifest_text) if manifest_text else None
+    if path is None or not path.is_file():
+        return []
+    _source, _fields, rows = read_manifest_details(path)
+    methods: list[str] = []
+    for row in rows:
+        method = str(row.get(SHOT_COLOUR_METHOD_FIELD, "") or "").strip().lower()
+        if method in SHOT_COLOUR_METHODS and method != project_method and method not in methods:
+            methods.append(method)
+    return methods
 
 
 def _strength_text(raw: str, low: float, high: float) -> str:

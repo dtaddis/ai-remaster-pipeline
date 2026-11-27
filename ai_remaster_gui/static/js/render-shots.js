@@ -567,7 +567,9 @@ function colourSegmentCard(context) {
     ...expectedVideos,
   ].filter(Boolean);
   const colourVideo = candidateVideos.find(path => outputExists('colour', path)) || '';
-  const method = settings('colour').method || 'deepexemplar';
+  const projectMethod = settings('colour').method || 'deepexemplar';
+  // A shot can use its own colour method (e.g. one the project's method leaves grey); blank follows the Colour tab.
+  const method = row.colour_method || projectMethod;
   const status = enabled ? (colorReady ? `Ready for ${colorizationLabel(method)}` : 'Missing color reference') : 'Disabled in manifest';
 
   return `
@@ -585,9 +587,27 @@ function colourSegmentCard(context) {
         <label>Segment</label>
         <p class="shot-time">${esc(colorizationLabel(method))} uses this reference for the selected shot range.</p>
       </div>
+      ${shotColourMethodHtml(context.manifest, row, projectMethod)}
       ${method === 'ltx' ? ltxShotControlsHtml(context.manifest, row) : ''}
     </article>
   `;
+}
+
+// A shot's own colourisation method. The project's method still colours every other shot; OpenAI
+// sends one paid image edit per frame of the shot.
+function shotColourMethodHtml(manifest, row, projectMethod) {
+  if (projectMethod === 'openai' || projectMethod === 'both') return '';
+  const own = row.colour_method || '';
+  const options = [['', `Project method (${colorizationLabel(projectMethod)})`],
+    ...['deepexemplar', 'colormnet', 'cmnet2', 'ltx', 'openai'].filter(m => m !== projectMethod).map(m => [m, colorizationLabel(m)])];
+  return `
+    <div class="ltx-shot-controls">
+      <label for="shotColourMethod_${row.index}">Colour method for this shot</label>
+      <select id="shotColourMethod_${row.index}" onchange="saveShotColourMethod(${jsArg(manifest)},${row.index},this.value)">
+        ${options.map(([value, label]) => `<option value="${value}" ${value === own ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+      </select>
+      ${own === 'openai' ? '<small>OpenAI Cloud sends one paid image edit per frame of this shot.</small>' : ''}
+    </div>`;
 }
 
 // A shot's own LTX Colorizer strength, and each reference frame's own guide strength. A blank

@@ -1469,6 +1469,13 @@ async function saveShotLtxStrength(manifest, index, key, value) {
   await redrawWithState(result.state, snap, true);
 }
 
+async function saveShotColourMethod(manifest, index, method) {
+  const snap = captureScrollState();
+  const result = await postJson('/api/shot-colour-method', { manifest, index, method });
+  if (!result.ok) return alert(result.error || "Could not update the shot's colour method");
+  await redrawWithState(result.state, snap, true);
+}
+
 async function saveReferenceLtxStrength(manifest, index, reference_index, value) {
   const snap = captureScrollState();
   const result = await postJson('/api/reference-ltx-strength', { manifest, index, reference_index, value });

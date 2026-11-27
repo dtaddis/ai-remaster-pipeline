@@ -114,6 +114,7 @@ from .references import (
     shot_views,
     update_shot_boundary,
     update_shot_fade,
+    shot_colour_methods,
 )
 from .file_dialogs import (
     applescript_quote,
@@ -1961,6 +1962,14 @@ class PipelineApp:
             add(["--output", output])
         add(["--processing-height", values.get("processing_height", "source")])
         add(["--intermediate-profile", canonical_intermediate_profile(self.settings.get("cloud", {}).get("intermediate_format"))])
+        # Shots with their own colour method run that method too, so it needs its settings as well.
+        for shot_method in [method, *shot_colour_methods(values.get("manifest", ""), method)]:
+            add(self._colour_method_args(config, values, shot_method))
+        return cmd
+
+    def _colour_method_args(self, config: dict[str, str], values: dict[str, str], method: str) -> list[str]:
+        cmd: list[str] = []
+        add = cmd.extend
         if method == "openai":
             reference_settings = self.settings.get("references", {})
             add(["--api-key", reference_settings.get("openai_api_key", "")])

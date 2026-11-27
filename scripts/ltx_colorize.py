@@ -491,8 +491,10 @@ def run_ltx_colorization(
     width: int,
     height: int,
     fps: float,
+    shot_segments: dict[int, Path] | None = None,
 ) -> list[Path]:
-    """Colourise every planned shot; returns one segment per shot, in order, for stitching."""
+    """Colourise every planned shot; returns one segment per shot, in order, for stitching.
+    shot_segments: shots already colourised by their own colour method, used as they are."""
     from outpaint_video import split_chunk
 
     args.ffmpeg_path = ffmpeg
@@ -508,12 +510,16 @@ def run_ltx_colorization(
     settings = {key: value for key, value in settings_signature(args).items() if key not in {"ltx_lora_strength", "ltx_reference_strength"}}
 
     # Describe every shot first, so Qwen3-VL and LTX never compete for VRAM mid-run.
+    shot_segments = shot_segments or {}
     references = [row_references(row) for row in rows]
-    prompts = [shot_prompt(args, row, refs) for row, refs in zip(rows, references)]
+    prompts = [shot_prompt(args, row, refs) if shot not in shot_segments else "" for shot, (row, refs) in enumerate(zip(rows, references))]
     free_comfy_models(args.comfy_url)
 
     segments: list[Path] = []
     for shot, (row, item) in enumerate(zip(rows, plan)):
+        if shot in shot_segments:
+            segments.append(shot_segments[shot])
+            continue
         start, end = item["start"], item["end"]
         chunks = shot_chunks(start, end, chunk_frames_for(args.ltx_chunk_seconds, fps), args.ltx_overlap_frames)
         lora_strength = shot_strength(row, "ltx_lora_strength", args.ltx_lora_strength)
