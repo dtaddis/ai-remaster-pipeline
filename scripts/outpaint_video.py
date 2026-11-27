@@ -2131,14 +2131,25 @@ def prune_api_prompt(prompt: dict[str, Any], output_node_id: str) -> dict[str, A
     return {node_id: node for node_id, node in prompt.items() if node_id in needed}
 
 
-def save_chunk_for_profile(prompt: dict[str, Any], output_node_id: str, profile: str) -> dict[str, Any]:
+def save_chunk_for_profile(
+    prompt: dict[str, Any], output_node_id: str, profile: str, *, has_audio: bool = True,
+) -> dict[str, Any]:
     """Save LTX's decoded frames in the intermediate profile instead of through core SaveVideo.
 
     SaveVideo always writes 8-bit 4:2:0 H.264 at libx264's default CRF 23, so every
     raw chunk lost detail and chroma before ARP's intermediate profile ever applied.
     """
     save = prompt.get(str(output_node_id))
-    if not save or save.get("class_type") != "SaveVideo":
+    if not save:
+        return prompt
+    if save.get("class_type") == "VHS_VideoCombine":
+        inputs = dict(save["inputs"])
+        inputs.setdefault("trim_to_audio", False)
+        if not has_audio:
+            inputs.pop("audio", None)
+        patched = {**prompt, str(output_node_id): {**save, "inputs": inputs}}
+        return prune_api_prompt(patched, output_node_id)
+    if save.get("class_type") != "SaveVideo":
         return prompt
     create_id = str(save["inputs"]["video"][0])
     create = prompt.get(create_id, {})
@@ -2155,7 +2166,7 @@ def save_chunk_for_profile(prompt: dict[str, Any], output_node_id: str, profile:
         "pingpong": False,
         "save_output": True,
     }
-    if "audio" in create["inputs"]:
+    if has_audio and "audio" in create["inputs"]:
         inputs["audio"] = create["inputs"]["audio"]
     patched = dict(prompt)
     patched[str(output_node_id)] = {"class_type": "VHS_VideoCombine", "inputs": inputs}
@@ -4018,11 +4029,14 @@ def main() -> int:
                         args, chunk_prepared, start_frame, end_frame, generation_fps, source_fps, render_width, render_height,
                     ) if chunk_mask_digest else {}
                     check = patch_check_masks(args.chunk_frame_mask_videos)
+                    chunk_has_audio = video_has_audio(ffmpeg, chunk_prepared)
 
                     def render_ltx(seed: int) -> Path:
                         workflow = json.loads(workflow_path.read_text(encoding="utf-8-sig"))
                         prompt = patch_workflow(args, workflow, chunk_prepared, comfy_dir, chunk_prefix, prompt_text, negative_text, seed, guide_image, extra_guides, auto_guide)
-                        prompt = save_chunk_for_profile(prompt, args.output_node_id, args.intermediate_profile)
+                        prompt = save_chunk_for_profile(
+                            prompt, args.output_node_id, args.intermediate_profile, has_audio=chunk_has_audio,
+                        )
                         prompt_id = queue_prompt(args.comfy_url, prompt)
                         print(f"Queued ComfyUI prompt: {prompt_id}", flush=True)
                         history = wait_for_prompt(args.comfy_url, prompt_id, args.poll_seconds)

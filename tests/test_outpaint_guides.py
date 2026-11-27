@@ -183,3 +183,23 @@ class ComfyChunkSaveTests(unittest.TestCase):
                     self.assertEqual(save["inputs"]["images"], create_inputs["images"])
                     self.assertEqual(save["inputs"]["frame_rate"], create_inputs["fps"])
                     self.assertNotIn("CreateVideo", {node["class_type"] for node in patched.values()})
+
+    def test_silent_ltx_chunks_do_not_request_audio_from_the_video_loader(self) -> None:
+        video = {"class_type": "VHS_LoadVideo", "inputs": {"video": "prepared.mkv"}}
+        prompt = {
+            "1": video,
+            "2": {"class_type": "CreateVideo", "inputs": {"images": ["1", 0], "fps": 25, "audio": ["1", 2]}},
+            "3": {"class_type": "SaveVideo", "inputs": {"video": ["2", 0], "filename_prefix": "chunk"}},
+        }
+        for has_audio in (False, True):
+            with self.subTest(has_audio=has_audio):
+                converted = ov.save_chunk_for_profile(prompt, "3", "high", has_audio=has_audio)
+                inputs = converted["3"]["inputs"]
+                self.assertEqual(inputs.get("audio"), ["1", 2] if has_audio else None)
+                self.assertIs(inputs["trim_to_audio"], False)
+                self.assertEqual(inputs["images"], ["1", 0])
+
+        legacy = {"1": video, "3": {"class_type": "VHS_VideoCombine", "inputs": {"images": ["1", 0], "audio": ["1", 2]}}}
+        patched = ov.save_chunk_for_profile(legacy, "3", "high", has_audio=False)
+        self.assertNotIn("audio", patched["3"]["inputs"])
+        self.assertIs(patched["3"]["inputs"]["trim_to_audio"], False)
