@@ -581,7 +581,7 @@ class PipelineApp:
         """Pipe every worker line back to ARP promptly while keeping one process tree stoppable."""
         child_env = os.environ.copy()
         child_env["PYTHONUNBUFFERED"] = "1"
-        allocation = self.settings.get("execution", {}).get("gpu_allocation", "")
+        allocation = (getattr(self, "settings", None) or {}).get("execution", {}).get("gpu_allocation", "")
         if allocation:
             child_env[ALLOCATION_ENV] = allocation
         # Workers print shot descriptions and file names. Without an agreed encoding the reader
