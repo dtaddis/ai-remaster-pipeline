@@ -135,18 +135,25 @@ H3_FUN_CONTROLNET = "minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.saf
 # Alibaba PAI's official 8-step PDD acceleration for FL2VA: a trunk LoRA plus per-step output
 # heads, loaded by the ComfyUI-MiniMax-H3-PDD-Acc pack (a plain LoRA loader drops the heads).
 H3_PDD_ACC = "MiniMax-H3-FL2VA-Acc-8Step.safetensors"
-H3_OUTPAINT_MODELS = [
-    HfModel("Abiray/MiniMax-H3-Pruned-GGUF", H3_DIFFUSION_GGUF, f"models/diffusion_models/{H3_DIFFUSION_GGUF}"),
+H3_COLOR_MODELS = {
+    "h3-fp8": "minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+    "h3-int8": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+}
+H3_COMMON_MODELS = [
     HfModel("realrebelai/MiniMax-H3_GGUFs", H3_TEXT_ENCODER_GGUF, f"models/text_encoders/{H3_TEXT_ENCODER_GGUF}"),
     HfModel("Comfy-Org/MiniMax-H3", f"vae/{H3_VIDEO_VAE}", f"models/vae/{H3_VIDEO_VAE}"),
     HfModel("Comfy-Org/MiniMax-H3", f"model_patches/{H3_FUN_CONTROLNET}", f"models/model_patches/{H3_FUN_CONTROLNET}"),
+]
+H3_OUTPAINT_MODELS = [
+    HfModel("Abiray/MiniMax-H3-Pruned-GGUF", H3_DIFFUSION_GGUF, f"models/diffusion_models/{H3_DIFFUSION_GGUF}"),
+    *H3_COMMON_MODELS,
 ]
 H3_PDD_FILE = HfModel("alibaba-pai/MiniMax-H3-Acc-LoRAs", H3_PDD_ACC, f"models/pdd_acc/{H3_PDD_ACC}")
 H3_LICENSE_REQUIRED = (
     "MiniMax H3 needs a licence before ARP downloads or runs it. Its Community License "
     f"({H3_LICENSE_URL}) does not cover the EU, UK, South Korea or USA; users there can apply "
     f"at {H3_LICENSE_APPLICATION_URL}. Once you are licensed, tick 'I am licensed to use "
-    "MiniMax H3' on the Outpainting tab (or pass --h3-license-confirmed)."
+    "MiniMax H3' on the stage using it (or pass --h3-license-confirmed)."
 )
 
 OUTPAINT_LORA_FILES = [
@@ -597,6 +604,14 @@ def ensure_h3_outpaint_models(comfy_dir: Path, license_confirmed: bool, pdd: boo
     if not license_confirmed:
         raise RuntimeError(H3_LICENSE_REQUIRED)
     ensure_hf_models(comfy_dir, [*H3_OUTPAINT_MODELS, *([H3_PDD_FILE] if pdd else [])])
+
+
+def ensure_h3_color_models(comfy_dir: Path, method: str, license_confirmed: bool) -> None:
+    if not license_confirmed:
+        raise RuntimeError(H3_LICENSE_REQUIRED)
+    model = H3_COLOR_MODELS[method]
+    subpath = f"diffusion_models/{model}"
+    ensure_hf_models(comfy_dir, [HfModel("Comfy-Org/MiniMax-H3", subpath, f"models/{subpath}"), *H3_COMMON_MODELS])
 
 
 def ensure_ltx25_upscale_models(comfy_dir: Path) -> None:

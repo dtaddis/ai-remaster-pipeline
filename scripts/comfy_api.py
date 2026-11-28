@@ -2,14 +2,18 @@
 
 import copy
 import json
+import os
 import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from comfy_multi_gpu import ALLOCATION_ENV, NODE_PACK_URL, apply_weight_allocation, parse_allocation
 
 
 def http_json(method: str, url: str, payload: dict[str, Any] | None = None, timeout: int = 30) -> dict[str, Any]:
@@ -30,7 +34,28 @@ def http_json(method: str, url: str, payload: dict[str, Any] | None = None, time
         raise RuntimeError(f'Timed out waiting for ComfyUI at {url}') from exc
 
 
+@lru_cache(maxsize=16)
+def multi_gpu_devices(comfy_url: str, loader: str) -> frozenset[str]:
+    info = http_json("GET", f"{comfy_url.rstrip('/')}/object_info/{loader}")
+    node = info.get(loader)
+    if not node:
+        raise RuntimeError(f"Multi-GPU needs {loader}. Install or update ComfyUI-MultiGPU ({NODE_PACK_URL}) and restart ComfyUI.")
+    specification = node.get("input", {}).get("required", {}).get("compute_device", [])
+    devices = specification[0] if specification else []
+    return frozenset(devices) if isinstance(devices, list) else frozenset()
+
+
 def queue_prompt(comfy_url: str, prompt: dict[str, Any], client_id: str | None = None) -> str:
+    if configured := os.environ.get(ALLOCATION_ENV, "").strip():
+        compute_device, allocation = parse_allocation(configured)
+        prompt, loaders = apply_weight_allocation(prompt, compute_device, allocation)
+        devices = {entry.split(",", 1)[0] for entry in allocation.split(";")}
+        for loader in sorted(loaders):
+            advertised = multi_gpu_devices(comfy_url, loader)
+            if advertised and (missing := (devices - {"cpu"}) - advertised):
+                raise RuntimeError(f"ComfyUI cannot see these configured CUDA devices: {', '.join(sorted(missing))}. Check the GPU indices in Settings.")
+        if loaders:
+            print(f"Multi-GPU diffusion weight allocation: {allocation}. Inference device: {compute_device}.", flush=True)
     print('Sending prompt nodes:', {k: v['class_type'] for k, v in prompt.items()}, flush=True)
     for node_id, node in sorted(prompt.items(), key=lambda x: int(x[0])):
         if node['class_type'] in ('KSampler', 'UnetLoaderGGUF', 'CLIPLoader', 'VAELoader'):

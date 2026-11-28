@@ -8,6 +8,7 @@ function drawSettings() {
     <section class="card">
       <h2>Settings</h2>
       ${comfySettingsHtml()}
+      ${executionSettingsHtml(settings('execution'))}
       ${intermediateSettingsHtml(cloud)}
       ${cloudSettingsHtml(cloud)}
       ${qwenSettingsHtml(refs)}
@@ -81,6 +82,41 @@ function comfySettingsHtml() {
     </div>
     <pre class="log" id="queue"></pre>
   `;
+}
+
+function executionSettingsHtml(execution) {
+  return `
+    <h3>Local Processing</h3>
+    <label for="cpuLimitPercent">CPU limit (%)</label>
+    <input id="cpuLimitPercent" type="number" min="1" max="100" step="1" value="${esc(execution.cpu_limit_percent || '100')}">
+    <small class="field-help">Windows only. The limit is shared by ARP and the processes it starts, including ComfyUI. 100% uses Windows’ normal CPU scheduling. Restart ARP to apply.</small>
+    <label for="gpuAllocation">ComfyUI GPU weight allocation (experimental)</label>
+    <input id="gpuAllocation" value="${esc(execution.gpu_allocation || '')}" placeholder="cuda:0,50%;cuda:1,50%">
+    <small class="field-help">Leave blank for the usual single-GPU setup. Install <a href="https://github.com/pollockjj/ComfyUI-MultiGPU" target="_blank" rel="noopener noreferrer">ComfyUI-MultiGPU</a> and restart ComfyUI before enabling. Enter two or more CUDA devices with percentages totaling 100. You can include a CPU share. The first CUDA device runs inference.</small>
+    <div class="actions">
+      <button type="button" class="primary" onclick="saveExecutionSettings()">Save Local Processing Settings</button>
+      <output id="executionSettingsStatus" role="status"></output>
+    </div>
+  `;
+}
+
+async function saveExecutionSettings() {
+  const cpu = document.getElementById('cpuLimitPercent');
+  if (!cpu.reportValidity()) return;
+  const result = await postJson('/api/settings', {
+    stage: 'execution',
+    values: {
+      cpu_limit_percent: cpu.value || '100',
+      gpu_allocation: document.getElementById('gpuAllocation').value,
+    },
+  });
+  const status = document.getElementById('executionSettingsStatus');
+  if (!result.ok) {
+    if (status) status.textContent = result.error || 'Could not save local processing settings.';
+    return;
+  }
+  state = await api(stateUrl());
+  if (status) status.textContent = 'Saved. Restart ARP to apply the CPU limit.';
 }
 
 function qwenSettingsHtml(refs) {

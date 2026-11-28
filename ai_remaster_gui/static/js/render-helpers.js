@@ -454,6 +454,9 @@ function selectOptionLabel(key, option) {
   if (key === 'method' && option === 'openai') return 'OpenAI API (cloud)';
   if ((key === 'method' || key === 'colorization_method') && option === 'cmnet2') return 'CMNET2 (multi-reference)';
   if ((key === 'method' || key === 'colorization_method') && option === 'ltx') return 'LTX Colorizer (redraws brightness)';
+  if ((key === 'method' || key === 'colorization_method') && ['h3-fp8', 'h3-int8'].includes(option)) {
+    return `MiniMax H3 ${option.slice(3).toUpperCase()} (experimental)`;
+  }
   if ((key === 'method' || key === 'colorization_method') && option === 'colormnet') return 'ColorMNet (single reference)';
   if ((key === 'method' || key === 'colorization_method') && option === 'deepexemplar') return 'Deep Exemplar (single reference)';
   if (key === 'colorization_method' && option === 'openai') return 'OpenAI Cloud';

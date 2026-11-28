@@ -274,6 +274,9 @@ function shotStageVisibleFields(st, s = {}) {
     const method = s.method || 'deepexemplar';
     if (method === 'openai') return st.fields.filter(field => common.has(field[0]) || cloud.has(field[0]));
     if (method === 'cmnet2') return st.fields.filter(field => common.has(field[0]));
+    if (['h3-fp8', 'h3-int8'].includes(method)) {
+      return st.fields.filter(field => common.has(field[0]) || field[0] === 'h3_license_confirmed');
+    }
     if (method === 'ltx') return st.fields.filter(field => (common.has(field[0]) && field[0] !== 'processing_height') || field[0].startsWith('ltx_'));
     if (method === 'colormnet') return st.fields.filter(field => common.has(field[0]) || legacyColorMNet.has(field[0]));
     if (method === 'deepexemplar') return st.fields.filter(field => common.has(field[0]) || deep.has(field[0]));
@@ -394,6 +397,9 @@ function colorizationMethodWarning(s) {
   }
   if (s.method === 'cmnet2') {
     return '<div class="inline-warning">CMNET2 preloads every approved reference frame for each shot into permanent memory. It inherits ColorMNet\'s non-commercial CC BY-NC-SA 4.0 terms.</div>';
+  }
+  if (['h3-fp8', 'h3-int8'].includes(s.method)) {
+    return '<div class="inline-warning">MiniMax H3 is experimental. It uses the grayscale video and timed colour references to redraw each shot. The initial download includes an approximately 21 GB transformer plus the shared text encoder, VAE and ControlNet. Check the <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MiniMax H3 license</a> before enabling it.</div>';
   }
   if (!['colormnet', 'both'].includes(s.method)) return '';
   return '<div class="inline-warning">ColorMNet uses Reference 1 only. Its custom node reports a CC BY-NC-SA 4.0 license; use it only for non-commercial work unless you have separate rights.</div>';
@@ -655,6 +661,8 @@ function colorizationLabel(method) {
   if (method === 'openai') return 'OpenAI Cloud';
   if (method === 'cmnet2') return 'CMNET2';
   if (method === 'ltx') return 'LTX Colorizer';
+  if (method === 'h3-fp8') return 'MiniMax H3 FP8';
+  if (method === 'h3-int8') return 'MiniMax H3 INT8';
   if (method === 'colormnet') return 'ColorMNet';
   if (method === 'both') return 'Deep Exemplar and ColorMNet';
   return 'Deep Exemplar';

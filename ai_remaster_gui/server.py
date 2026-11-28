@@ -130,6 +130,7 @@ from .file_dialogs import (
     remember_browse_dir,
 )
 from .console_log import ConsoleLog
+from .cpu_limit import cpu_limit_percent, limit_cpu_on_windows
 from .cloud import high_memory_gpu_types, stage_uses_runpod, stop_runpod_pod, wrap_runpod_command
 from .image_sequences import parse_image_paths, prepare_image_sequence, sequence_state
 from .lifecycle import (
@@ -242,7 +243,8 @@ import chunk_plan  # noqa: E402
 from outpaint_geometry import crop_box, source_placement  # noqa: E402
 import minimax_h3_outpaint as h3  # noqa: E402
 import wan_vace_outpaint as wan  # noqa: E402
-from dependency_manager import H3_LICENSE_REQUIRED  # noqa: E402
+from comfy_multi_gpu import ALLOCATION_ENV, parse_allocation  # noqa: E402
+from dependency_manager import H3_COLOR_MODELS, H3_LICENSE_REQUIRED  # noqa: E402
 from model_paths import resolve_comfy_model_path  # noqa: E402
 
 from . import state  # shared singleton registry; sibling modules read state.APP
@@ -579,6 +581,9 @@ class PipelineApp:
         """Pipe every worker line back to ARP promptly while keeping one process tree stoppable."""
         child_env = os.environ.copy()
         child_env["PYTHONUNBUFFERED"] = "1"
+        allocation = self.settings.get("execution", {}).get("gpu_allocation", "")
+        if allocation:
+            child_env[ALLOCATION_ENV] = allocation
         # Workers print shot descriptions and file names. Without an agreed encoding the reader
         # decodes with the Windows code page, and one curly quote (UTF-8 E2 80 9D) killed it
         # mid-run: the pipe filled and the worker hung on its next print.
@@ -1082,6 +1087,12 @@ class PipelineApp:
         return payload
 
     def update_settings(self, stage: str, values: dict[str, str]) -> None:
+        if stage == "execution":
+            values = dict(values)
+            if "cpu_limit_percent" in values:
+                values["cpu_limit_percent"] = str(cpu_limit_percent(values["cpu_limit_percent"]))
+            if "gpu_allocation" in values:
+                _, values["gpu_allocation"] = parse_allocation(str(values["gpu_allocation"]))
         previous_source = self.settings.get("global", {}).get("source", "") if stage == "global" else ""
         if stage == "global" and "source" in values:
             if str(values.get("source", "")) != previous_source and "source_images" not in values:
@@ -1135,7 +1146,7 @@ class PipelineApp:
         elif stage == "global" and ({"cleanup", "stabilize", "colorize", "expand_outpaint", "upscale"} & set(values)):
             self.hydrate_stage_inputs("global")
         elif stage == "colour" and "method" in values:
-            if values.get("method") in {"deepexemplar", "colormnet", "cmnet2", "ltx", "openai"}:
+            if values.get("method") in {"deepexemplar", "colormnet", "cmnet2", "ltx", "openai", *H3_COLOR_MODELS}:
                 self.settings.setdefault("recomp", {})["colorization_method"] = str(values["method"])
             self.hydrate_stage_inputs("colour")
         elif stage == "recomp" and "colorization_method" in values:
@@ -1327,7 +1338,9 @@ class PipelineApp:
 
     def clear_overview(self) -> None:
         last_browse_dir = self.settings.get("global", {}).get("last_browse_dir", "")
+        execution = self.settings.get("execution", {})
         self.settings = default_settings(include_newest_source=False)
+        self.settings["execution"].update(execution)
         with self.source_analysis_lock:
             self.source_tone_default_keys.clear()
         if last_browse_dir:
@@ -1987,6 +2000,11 @@ class PipelineApp:
             add(["--ltx-reference-strength", values.get("ltx_reference_strength", "1") or "1"])
             add_bool_flags(cmd, values, ("ltx_describe",), default="true")
             return cmd
+        if method in H3_COLOR_MODELS:
+            add(["--comfy-dir", comfy_dir_for(config), "--comfy-url", comfy_url_for(config), "--comfy-output-root", comfy_output_root_for(config)])
+            if is_true(values, "h3_license_confirmed") or is_true(self.settings.get("outpaint", {}), "h3_license_confirmed"):
+                add(["--h3-license-confirmed"])
+            return cmd
         if method == "cmnet2":
             add(["--cmnet2-dir", str(ROOT / "vendor" / "cmnet2")])
             add(["--comfy-dir", comfy_dir_for(config)])
@@ -2121,6 +2139,14 @@ class PipelineApp:
         if (
             stage_key == "outpaint"
             and self.settings.get("outpaint", {}).get("outpaint_model") == "h3"
+            and not is_true(self.settings.get("outpaint", {}), "h3_license_confirmed")
+        ):
+            return False, H3_LICENSE_REQUIRED
+        colour_values = self.settings.get("colour", {})
+        if (
+            stage_key == "colour"
+            and colour_values.get("method") in H3_COLOR_MODELS
+            and not is_true(colour_values, "h3_license_confirmed")
             and not is_true(self.settings.get("outpaint", {}), "h3_license_confirmed")
         ):
             return False, H3_LICENSE_REQUIRED
@@ -4188,8 +4214,15 @@ APP.normalize_loaded_source_state()
 def main() -> int:
     os.chdir(ROOT)
     install_shutdown_handlers()
-    if os.environ.get("AI_REMASTER_NO_COMFY_AUTOSTART") != "1":
-            start_comfy_if_needed()
+    autostart_comfy = os.environ.get("AI_REMASTER_NO_COMFY_AUTOSTART") != "1"
+    limit = 100
+    if os.name == "nt":
+        try:
+            limit = cpu_limit_percent(APP.settings.get("execution", {}).get("cpu_limit_percent", "100"))
+        except ValueError as exc:
+            APP.log.append(str(exc))
+    if autostart_comfy and limit == 100:
+        start_comfy_if_needed()
     host = "127.0.0.1"
     requested_port = int(os.environ.get("AI_REMASTER_GUI_PORT", "8765"))
     server = create_server(host, requested_port)
@@ -4197,6 +4230,15 @@ def main() -> int:
     print(f"AI Remaster GUI {APP_VERSION} running at {url}")
     if os.environ.get("AI_REMASTER_NO_BROWSER") != "1":
         webbrowser.open(url)
+    if limit < 100:
+        # Open the browser first so a newly launched browser stays outside ARP's job.
+        try:
+            limit_cpu_on_windows(limit)
+            APP.log.append(f"Windows CPU limit: {limit}% shared by ARP and the workers it starts.")
+        except OSError as exc:
+            APP.log.append(f"Could not apply the Windows CPU limit of {limit}%. Local processing will run uncapped: {exc}")
+        if autostart_comfy:
+            start_comfy_if_needed()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

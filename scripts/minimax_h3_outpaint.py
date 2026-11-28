@@ -135,7 +135,7 @@ class H3Settings:
 
 def build_h3_prompt(
     control_name: str,
-    mask_name: str,
+    mask_name: str | None,
     width: int,
     height: int,
     length: int,
@@ -145,6 +145,8 @@ def build_h3_prompt(
     settings: H3Settings,
     output_prefix: str,
     context_frames: int = 0,
+    *,
+    diffusion_model: str = H3_DIFFUSION_GGUF,
 ) -> dict[str, Any]:
     """API prompt for one H3 pass. The control video is the source with generated regions in
     mid-grey; the Fun ControlNet re-blanks masked pixels itself, so the grey only has to agree.
@@ -155,17 +157,28 @@ def build_h3_prompt(
     and never denoised, so the pass continues from them exactly.
     """
     model_source = ["10", 0]
+    model_loader = (
+        {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": diffusion_model}}
+        if diffusion_model.lower().endswith(".gguf")
+        else {"class_type": "UNETLoader", "inputs": {"unet_name": diffusion_model, "weight_dtype": "default"}}
+    )
     prompt: dict[str, Any] = {
         "1": {"class_type": "LoadVideo", "inputs": {"file": control_name}, "_meta": {"title": "ARP H3 source video"}},
         "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
-        "3": {"class_type": "LoadVideo", "inputs": {"file": mask_name}, "_meta": {"title": "ARP H3 regenerate mask"}},
-        "4": {"class_type": "GetVideoComponents", "inputs": {"video": ["3", 0]}},
-        "5": {"class_type": "ImageToMask", "inputs": {"image": ["4", 0], "channel": "red"}},
-        "10": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": H3_DIFFUSION_GGUF}},
+        "10": model_loader,
         "12": {"class_type": "ModelPatchLoader", "inputs": {"name": H3_FUN_CONTROLNET}},
         "13": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": H3_TEXT_ENCODER_GGUF, "type": "minimax"}},
         "14": {"class_type": "VAELoader", "inputs": {"vae_name": H3_VIDEO_VAE}},
     }
+    if mask_name is None:
+        control_inputs = {"control_video": ["2", 0]}
+    else:
+        prompt.update({
+            "3": {"class_type": "LoadVideo", "inputs": {"file": mask_name}, "_meta": {"title": "ARP H3 regenerate mask"}},
+            "4": {"class_type": "GetVideoComponents", "inputs": {"video": ["3", 0]}},
+            "5": {"class_type": "ImageToMask", "inputs": {"image": ["4", 0], "channel": "red"}},
+        })
+        control_inputs = {"mask": ["5", 0], "source_video": ["2", 0]}
     if settings.pdd:
         prompt["11"] = {
             "class_type": "MiniMaxH3SigmaShift",
@@ -193,8 +206,7 @@ def build_h3_prompt(
                 "strength": float(settings.control_strength),
                 "start_percent": 0.0,
                 "end_percent": 1.0,
-                "mask": ["5", 0],
-                "source_video": ["2", 0],
+                **control_inputs,
             },
         },
         "16": {

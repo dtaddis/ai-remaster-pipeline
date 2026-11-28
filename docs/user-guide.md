@@ -228,6 +228,8 @@ Review each shot's colour references alongside the corresponding colourized vide
 
 Because Dearchive can introduce colour of its own, ARP converts extracted source stills and the video stream back to neutral grayscale before reference generation and before Deep Exemplar, ColorMNet, or CMNET2. The generated colour reference stays in colour and guides the selected model as usual. OpenAI Cloud is the exception: it may retain existing colour evidence when enhancing footage.
 
+**MiniMax H3 FP8** and **MiniMax H3 INT8** are experimental methods in the Colorization tab. Both use the shot's grayscale video as structural control and place approved colour references at their original frames. The first render downloads the selected transformer and its shared models. Confirm your eligibility under the [MiniMax H3 licence](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) before enabling it.
+
 ![Colorization tab](../assets/screenshots/walkthrough/arp-walkthrough-colorization.jpg)
 
 ### Recomposition
@@ -257,6 +259,10 @@ Selecting Upscaling also enables Shot Detection. The Upscaling page exposes AI s
 ### Settings
 
 Settings contains ComfyUI connection details, queue/log inspection, and global pipeline defaults that are useful but too noisy for the main stage tabs.
+
+Under **Settings → Local Processing**, Windows users can set a **CPU limit** for ARP and the workers it starts. **100%** keeps normal scheduling. For example, **80%** caps their combined CPU allowance at 80%. Restart ARP to apply. If ComfyUI is already running separately, exit it before restarting ARP so ARP can start a capped worker.
+
+**ComfyUI GPU weight allocation** is experimental. Install [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) in your local ComfyUI and restart it. An allocation such as `cuda:0,40%;cuda:1,50%;cpu,10%` distributes compatible diffusion model weights, with inference on the first listed CUDA device. Choose shares that leave room for inference on that device. A blank allocation uses the existing setup.
 
 ## ComfyUI And Models
 

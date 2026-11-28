@@ -7,6 +7,7 @@ import io
 import json
 import shutil
 import subprocess
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from common import (
     video_info,
     write_signature,
 )
+from dependency_manager import H3_COLOR_MODELS, H3_LICENSE_REQUIRED
 from intermediate_video import codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args
 from stream_copy import copy_join, count_video_packets, require_frames
 
@@ -76,7 +78,7 @@ def parse_time(text: str) -> float:
 
 
 def method_suffix(method: str) -> str:
-    if method in {"colormnet", "cmnet2", "openai", "ltx"}:
+    if method in {"colormnet", "cmnet2", "openai", "ltx", *H3_COLOR_MODELS}:
         return method
     return "deepexemplar"
 
@@ -218,8 +220,8 @@ def default_output(manifest: Path, manifest_source: str | None, method: str) -> 
     return ROOT / "intermediate" / "outpainted_colorized" / aid.artifact_name(aid.source_word(name_src), "color", ident, "mkv")
 
 
-def reference_signature(row: dict[str, str]) -> dict[str, Any]:
-    refs = row_references(row)
+def reference_signature(row: dict[str, str], *, colour_only: bool = False) -> dict[str, Any]:
+    refs = row_references(row, colour_only=colour_only)
     return {
         "start": row.get("start", ""),
         "end": row.get("end", ""),
@@ -247,9 +249,9 @@ def row_path_signature(row: dict[str, str], key: str) -> dict[str, Any]:
     return sig
 
 
-def shot_input_signature(row: dict[str, str]) -> dict[str, Any]:
+def shot_input_signature(row: dict[str, str], *, colour_only: bool = False) -> dict[str, Any]:
     """Everything about a manifest row that can make a cached shot segment stale."""
-    refs = row_references(row)
+    refs = row_references(row, colour_only=colour_only)
     # A shot's own colour method is signed by the run that uses it (shot_method_segments), so adding
     # the column leaves every cached segment of the project's own method valid.
     unsigned_row_keys = {"color_reference_previous", COLOUR_METHOD_FIELD, *LTX_ROW_KEYS}
@@ -302,6 +304,10 @@ def method_settings_signature(args: argparse.Namespace) -> dict[str, Any]:
         )
     elif args.method == "ltx":
         settings.update(ltx_colorize.settings_signature(args))
+    elif args.method in H3_COLOR_MODELS:
+        import minimax_h3_colorize
+
+        settings.update(minimax_h3_colorize.settings_signature(args.method))
     elif args.method == "cmnet2":
         settings.update(
             {
@@ -322,7 +328,11 @@ def method_settings_signature(args: argparse.Namespace) -> dict[str, Any]:
     return settings
 
 
-def signature(args: argparse.Namespace, manifest: Path, source_video: Path, rows: list[dict[str, str]]) -> dict[str, Any]:
+def signature(
+    args: argparse.Namespace, manifest: Path, source_video: Path, rows: list[dict[str, str]],
+    *, override_indices: Collection[int] = (),
+) -> dict[str, Any]:
+    colour_only = [args.method in H3_COLOR_MODELS and index not in override_indices for index in range(len(rows))]
     return {
         "version": 11,
         "tool": "colorize_video.py",
@@ -332,8 +342,8 @@ def signature(args: argparse.Namespace, manifest: Path, source_video: Path, rows
         "source_video": root_relative(source_video),
         "source_fingerprint": file_fingerprint(source_video),
         "grayscale_video_input": args.method != "openai",
-        "references": [reference_signature(row) for row in rows],
-        "shot_inputs": [shot_input_signature(row) for row in rows],
+        "references": [reference_signature(row, colour_only=only) for row, only in zip(rows, colour_only)],
+        "shot_inputs": [shot_input_signature(row, colour_only=only) for row, only in zip(rows, colour_only)],
         "settings": method_settings_signature(args),
         **({"ltx_shots": [ltx_shot_signature(row) for row in rows]} if args.method == "ltx" else {}),
     }
@@ -351,13 +361,19 @@ def row_reference(row: dict[str, str]) -> Path:
     return path
 
 
-def row_references(row: dict[str, str]) -> list[dict[str, Any]]:
+def row_references(row: dict[str, str], *, colour_only: bool = False) -> list[dict[str, Any]]:
     values: list[dict[str, Any]] = []
     for item in reference_items(row):
         effective = dict(row)
         effective.update(item)
+        if colour_only:
+            reference = effective.get("color_reference") or effective.get("reference")
+            if not reference or not (path := resolve_path(reference)).is_file():
+                continue
+        else:
+            path = row_reference(effective)
         values.append({
-            "path": row_reference(effective),
+            "path": path,
             "selected_frame": optional_int(item.get("selected_frame")),
             "guide_strength": optional_float(item.get("guide_strength")),
         })
@@ -1186,7 +1202,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--source-video", help="Override the # source_video from the manifest.")
     parser.add_argument("--output")
-    parser.add_argument("--method", choices=["deepexemplar", "colormnet", "cmnet2", "openai", "ltx", "both"], default="deepexemplar")
+    parser.add_argument("--method", choices=["deepexemplar", "colormnet", "cmnet2", "openai", "ltx", "both", *H3_COLOR_MODELS], default="deepexemplar")
+    parser.add_argument("--h3-license-confirmed", action="store_true", help="Confirm you are licensed to use MiniMax H3.")
     parser.add_argument("--comfy-url", default=config.get("comfy_url", "http://127.0.0.1:8188"))
     parser.add_argument("--comfy-dir", default=config.get("comfy_dir", str(ROOT / "tools" / "comfyui")))
     parser.add_argument("--comfy-output-root", default="")
@@ -1259,15 +1276,22 @@ def run(args: argparse.Namespace) -> int:
     output = resolve_path(args.output) if args.output else default_output(manifest, source_from_manifest, args.method)
     source_info = video_info(source_video)
     source_width, source_height = int(source_info["width"]), int(source_info["height"])
+    is_h3 = args.method in H3_COLOR_MODELS
     if args.method == "ltx":
         target_width, target_height = ltx_colorize.ltx_dimensions(source_width, source_height, args.ltx_height)
     else:
         target_width, target_height = processing_dimensions(source_width, source_height, args.processing_height)
-    sig = signature(args, manifest, source_video, rows)
+        if is_h3:
+            import minimax_h3_colorize
+
+            target_width, target_height = minimax_h3_colorize.dimensions(target_width, target_height)
+            if not args.dry_run and not args.h3_license_confirmed:
+                raise RuntimeError(H3_LICENSE_REQUIRED)
     methods = shot_methods(rows, args.method)
     if methods and args.method == "openai":
-        raise RuntimeError("Shots with their own colour method need the project to use Deep Exemplar, ColorMNet, CMNET2 or LTX "
-                           "(OpenAI colours the project frame by frame, not shot by shot).")
+        raise RuntimeError("Choose a shot-based project colour method to apply individual shot overrides. "
+                           "OpenAI Cloud processes the project frame by frame.")
+    sig = signature(args, manifest, source_video, rows, override_indices=methods)
     if methods:
         sig["shot_methods"] = shot_methods_signature(args, methods)
     if not args.force and resumable_output(output, sig, width=target_width, height=target_height):
@@ -1330,6 +1354,18 @@ def run(args: argparse.Namespace) -> int:
         stitch_colorized(ffmpeg, segments, transitions, output, fps, safe_stem(source_video.name))
         write_signature(output, sig)
         print(f"Wrote LTX Colorizer video: {output}", flush=True)
+        return 0
+    if is_h3:
+        references = [
+            [] if index in shot_segments else row_references(row, colour_only=True)
+            for index, row in enumerate(rows)
+        ]
+        segments = minimax_h3_colorize.run_colorization(
+            args, processing_video, plan, references, ffmpeg, width, height, fps, shot_segments,
+        )
+        stitch_colorized(ffmpeg, segments, transitions, output, fps, safe_stem(source_video.name))
+        write_signature(output, sig)
+        print(f"Wrote MiniMax H3 colorized video: {output}", flush=True)
         return 0
     if args.method == "cmnet2":
         return run_cmnet2_colorization(

@@ -156,6 +156,7 @@ def base_settings() -> dict[str, dict[str, str]]:
         "section_end": "",
         "last_browse_dir": "",
     }
+    defaults["execution"] = {"cpu_limit_percent": "100", "gpu_allocation": ""}
     defaults["cloud"] = {
         "runpod_api_key": "",
         "runpod_pod_id": "",

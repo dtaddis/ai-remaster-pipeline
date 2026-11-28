@@ -53,7 +53,7 @@ def source_analysis_key(signature: tuple[str, int, int]) -> str:
 def project_payload(settings: dict[str, dict[str, str]]) -> dict:
     stored_settings = {
         stage: {key: value for key, value in values.items() if key not in SECRET_SETTING_KEYS}
-        for stage, values in settings.items()
+        for stage, values in settings.items() if stage != "execution"
     }
     return {
         "schema_version": PROJECT_SCHEMA_VERSION,
@@ -101,9 +101,10 @@ def load_project_payload(data: dict) -> dict[str, dict[str, str]]:
     # currently open.  In particular, projects saved before image-sequence support do not contain
     # source_images/source_sequence_preview; inheriting those fields could make their conventional
     # video source get replaced by the previously-open sequence during restore_image_sequence_source.
-    # Keep only machine-local secrets which are deliberately excluded from project bundles.
+    # Keep machine-local settings from this installation when opening a project.
     current = load_settings()
     loaded = default_settings(include_newest_source=False)
+    loaded["execution"].update(current.get("execution", {}))
     for stage, values in current.items():
         if stage not in loaded:
             continue
@@ -111,7 +112,7 @@ def load_project_payload(data: dict) -> dict[str, dict[str, str]]:
             if key in values:
                 loaded[stage][key] = values[key]
     for stage, values in settings.items():
-        if stage in loaded and isinstance(values, dict):
+        if stage != "execution" and stage in loaded and isinstance(values, dict):
             loaded[stage].update({str(key): str(value) for key, value in values.items()})
     if not loaded.get("global", {}).get("source"):
         loaded.setdefault("global", {})["expand_outpaint"] = "true"
