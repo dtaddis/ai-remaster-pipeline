@@ -248,12 +248,17 @@ def edit_guide(args: argparse.Namespace) -> Path:
     if args.dry_run:
         return output
 
+    # Extra reference images (e.g. a close-up of the person to draw) go after the guide; the mask applies to the first image.
+    refs = list(getattr(args, "reference_image", None) or [])
+    image_parts = [multipart_bytes("image[]" if refs else "image", "guide.png", image_png, "image/png")]
+    for i, ref in enumerate(refs):
+        image_parts.append(multipart_bytes("image[]", f"reference_{i + 1}.png", Path(ref).read_bytes(), "image/png"))
     body = b"".join([
         multipart_field("model", args.model),
         multipart_field("prompt", prompt),
         multipart_field("size", f"{canvas[0]}x{canvas[1]}"),
         multipart_field("quality", args.quality),
-        multipart_bytes("image", "guide.png", image_png, "image/png"),
+        *image_parts,
         multipart_bytes("mask", "mask.png", mask_png, "image/png"),
         f"--{BOUNDARY}--\r\n".encode("utf-8"),
     ])
@@ -298,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tone-radius-px", type=float, default=DEFAULT_TONE_RADIUS_PX, help="Finest tone-matching window (Gaussian sigma) at a 704px short edge, scaled with the frame.")
     parser.add_argument("--grow-px", type=int, default=8, help="How far past the mask the model may repaint (API canvas pixels).")
     parser.add_argument("--no-tone-match", action="store_true")
+    parser.add_argument("--reference-image", action="append", type=Path, default=[],
+                        help="Extra reference image(s) sent after the guide (the mask edits the guide only). Repeatable.")
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--max-retries", type=int, default=5)
     parser.add_argument("--dry-run", action="store_true")
