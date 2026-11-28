@@ -1141,6 +1141,9 @@ class PipelineApp:
             if signature is not None:
                 with self.source_analysis_lock:
                     self.source_tone_default_keys.discard(source_analysis_key(signature))
+        if stage == "global" and {"section_start", "section_end"} & set(values) and str(values.get("source", previous_source)) == previous_source:
+            fps = float(video_metrics(resolve_video_source(previous_source)).get("fps") or 0) if previous_source else 0.0
+            values = {key: snap_section_time(value, fps) if key in {"section_start", "section_end"} else value for key, value in values.items()}
         self.settings.setdefault(stage, {}).update({key: str(value) for key, value in values.items()})
         if stage == "global" and {"source", "section_start", "section_end"} & set(values):
             self.log.append(f"Loading source material: {values.get('source')}")
@@ -1457,16 +1460,22 @@ class PipelineApp:
         reference images, and pointed at this clip. Its reference folders are copied too, so
         the two models' shot lists never edit or prune each other's images. Shot Detection then
         keeps every shot as long as the clip's length and the detection settings match.
+
+        Moving the section's end renames the clip the same way, so with no other model's list,
+        the list of the same section under its previous end is carried over. The shots fall on
+        the same frames; Shot Detection then finds the last shot's new length and keeps its edits.
         """
         current_text = manifest_for_outpainted(outpainted_text)
         current = resolve(current_text) if current_text else None
         if not current or current.exists():
             return ""
-        candidates = [
-            (resolve(other), resolve(manifest))
-            for other in other_model_outpaints(outpainted_text)
-            if (manifest := manifest_for_outpainted(other)) and resolve(manifest).is_file()
-        ]
+        def shot_lists(clips: list[str]) -> list[tuple[Path, Path]]:
+            return [
+                (resolve(other), resolve(manifest))
+                for other in clips
+                if (manifest := manifest_for_outpainted(other)) and resolve(manifest).is_file()
+            ]
+        candidates = shot_lists(other_model_outpaints(outpainted_text)) or shot_lists(self.same_start_section_outpaints())
         if not candidates:
             return ""
         other_clip, saved = max(candidates, key=lambda pair: pair[1].stat().st_mtime)
@@ -1490,8 +1499,20 @@ class PipelineApp:
         except OSError as exc:
             self.log.append(f"Could not carry the shot list {rel(saved)} over to {current_text}: {exc}")
             return ""
-        self.log.append(f"Carried the shot list and its reference images over from the other outpaint model: {rel(saved)} -> {current_text}")
+        self.log.append(f"Carried the shot list and its reference images over from the other outpaint: {rel(saved)} -> {current_text}")
         return current_text
+
+    def same_start_section_outpaints(self) -> list[str]:
+        """This outpaint as named for the section under another end time, for every model."""
+        source = self.outpaint_source_for()
+        if not source:
+            return []
+        values = self.settings.get("outpaint", {})
+        clips: list[str] = []
+        for section in section_clips_with_same_start(resolve_video_source(source)):
+            clip = outpaint_output_for(rel(section), values.get("target_aspect", "16:9"), values.get("target_height", "720"))
+            clips.extend((clip, *other_model_outpaints(clip)))
+        return clips
 
     def clear_derived_stage_inputs(self) -> None:
         for stage_key, keys in {
@@ -1676,7 +1697,7 @@ class PipelineApp:
             return ""
         values = self.settings.get("outpaint", {})
         clip = outpaint_output_for(source, values.get("target_aspect", "16:9"), values.get("target_height", "720"))
-        for candidate in (clip, *other_model_outpaints(clip)):
+        for candidate in (clip, *other_model_outpaints(clip), *self.same_start_section_outpaints()):
             manifest = manifest_for_outpainted(candidate)
             if manifest and resolve(manifest).is_file():
                 return manifest
@@ -3634,13 +3655,41 @@ def outpaint_chunk_manifest_for(source_text: str, values: dict[str, str]) -> str
     return rel(ROOT / "manifests" / "outpaint_chunks" / aid.outpaint_name(source.name, aspect, width, height, crop, black, "chunks", "csv"))
 
 
+def snap_section_time(value: object, fps: float) -> object:
+    """A section edge moved to the exact time of its nearest frame; anything else is left alone."""
+    try:
+        seconds = float(str(value))
+        return f"{round(seconds * fps) / fps:.6f}" if seconds > 0 and fps > 0 else value
+    except (ValueError, OverflowError):
+        return value
+
+
+def section_clips_with_same_start(source: Path) -> list[Path]:
+    """Other section clips of this source that start at the same time, newest first.
+
+    Only their end differs, so a frame number means the same picture in each of them, and work
+    keyed on one clip's name (guide frames, shot lists) still applies to the others.
+    """
+    pattern = re.compile(r"(.+)_(\d{10})_\d{10}_(?:low|medium|high|lossless)\.mkv")
+    match = pattern.fullmatch(source.name)
+    if not match or source.parent.name != "source_sections" or not source.parent.is_dir():
+        return []
+    stem, start = match.group(1), match.group(2)
+    clips = []
+    for path in source.parent.iterdir():
+        other = pattern.fullmatch(path.name)
+        if other and path.name != source.name and other.group(1) == stem and other.group(2) == start:
+            clips.append(path)
+    return sorted(clips, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
 def legacy_outpaint_chunk_manifests(source_text: str, values: dict[str, str]) -> list[Path]:
     """Chunk plans for this source and geometry that were saved under older names.
 
-    The plan's name hashes its identity, so an identity version bump or the 2026-09-15 rename of
-    section clips (``<stem>_<range>.mp4`` became ``<stem>_<range>_<profile>.mkv``) gives the same
-    plan a new name, and its guide frames appear to vanish. Edited plans come first, then the
-    newest.
+    The plan's name hashes its identity, so an identity version bump, the 2026-09-15 rename of
+    section clips (``<stem>_<range>.mp4`` became ``<stem>_<range>_<profile>.mkv``) or moving the
+    section's end gives the same plan a new name, and its guide frames appear to vanish. Edited
+    plans come first, then the newest.
     """
     if not source_text:
         return []
@@ -3653,6 +3702,7 @@ def legacy_outpaint_chunk_manifests(source_text: str, values: dict[str, str]) ->
     section = re.fullmatch(r"(.+_\d{10}_\d{10})_(?:low|medium|high|lossless)\.mkv", source.name)
     if section and source.parent.name == "source_sections":
         source_names.append(f"{section.group(1)}.mp4")
+    source_names.extend(clip.name for clip in section_clips_with_same_start(source))
     basenames: list[str] = []
     for name in source_names:
         basenames.append(aid.outpaint_basename(name, aspect, width, height, crop, black, "chunks"))

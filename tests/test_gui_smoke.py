@@ -4230,6 +4230,114 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(read_rows[0]["end_frame"], "7")
         self.assertEqual(read_rows[1]["start_frame"], "7")
 
+    def test_shot_redetection_keeps_the_last_shot_when_the_section_end_moves(self) -> None:
+        with tempfile.TemporaryDirectory(dir=app.ROOT) as tmp_text:
+            folder = Path(tmp_text)
+            source = folder / "source.mp4"
+            manifest = folder / "shots.csv"
+            info = generate_references.VideoInfo(width=16, height=9, fps=24.0, frame_count=40, duration=40 / 24.0)
+            previous = [
+                generate_references.ReferenceRow(0, 0, 10, 4, 4 / 24.0, folder / "old_a.png", folder / "chosen_a.png"),
+                generate_references.ReferenceRow(1, 10, 30, 20, 20 / 24.0, folder / "old_b.png", folder / "chosen_b.png"),
+            ]
+            generate_references.write_manifest(manifest, source, previous, info)
+            _source, fields, rows = app.read_manifest_details(manifest)
+            rows[1]["prompt"] = "a red coat"
+            app.write_manifest_details(manifest, _source, fields, rows)
+
+            detected = [
+                generate_references.ReferenceRow(0, 0, 10, 5, 5 / 24.0, folder / "new_a.png", folder / "new_a_color.png"),
+                generate_references.ReferenceRow(1, 10, 40, 25, 25 / 24.0, folder / "new_b.png", folder / "new_b_color.png"),
+            ]
+            _previous_source, previous_fields, previous_rows = generate_references.read_manifest(manifest)
+            kept = generate_references.carry_over_rows(detected, previous_rows, info.fps)
+            generate_references.write_manifest(manifest, source, detected, info, kept, previous_fields)
+            _source, fields, rows = app.read_manifest_details(manifest)
+
+        self.assertEqual(list(kept), [0, 1])
+        self.assertEqual(rows[1]["prompt"], "a red coat")
+        self.assertEqual(Path(rows[1]["color_reference"]).name, "chosen_b.png")
+        self.assertEqual((rows[1]["start_frame"], rows[1]["end_frame"], rows[1]["selected_frame"]), ("10", "40", "20"))
+
+    def test_a_longer_section_keeps_its_old_cuts_and_detects_only_the_new_frames(self) -> None:
+        info = generate_references.VideoInfo(width=16, height=9, fps=24.0, frame_count=200, duration=200 / 24.0)
+        args = generate_references.build_parser().parse_args(["--source-video", "x.mp4"])
+        previous = [
+            {"start_frame": "0", "end_frame": "50", "selected_frame": "20"},
+            {"start_frame": "50", "end_frame": "90", "selected_frame": "70"},
+            {"start_frame": "90", "end_frame": "140", "selected_frame": "100"},
+        ]
+        # Re-detection on the re-render moved the first cut, found an extra one at 100 (well inside
+        # the old frames) and a real new one at 170, after the old end of 140.
+        detected = [generate_references.Shot(i, s, e, []) for i, (s, e) in enumerate([(0, 44), (44, 90), (90, 100), (100, 170), (170, 200)])]
+
+        shots = generate_references.keep_previous_cuts(detected, [], previous, info, args)
+        shorter = generate_references.keep_previous_cuts(detected, [], previous + [{"start_frame": "140", "end_frame": "260"}], info, args)
+
+        self.assertEqual([(shot.start_frame, shot.end_frame) for shot in shots], [(0, 50), (50, 90), (90, 170), (170, 200)])
+        self.assertIs(shorter, detected)
+
+    def test_moving_the_section_end_keeps_the_chunk_plan_and_its_guides(self) -> None:
+        sections = app.ROOT / "intermediate" / "source_sections"
+        plans = app.ROOT / "manifests" / "outpaint_chunks"
+        chunk_header = "chunk_index,start_frame,end_frame,seed,custom_seconds,guide_frames,auto_start_guide\n"
+        values = {"target_aspect": "16:9", "target_height": "720", "edge_left": "-10", "edge_right": "-10"}
+        crop = [10, 10, 0, 0]
+        old_clip = sections / "Zzarpend_0000000000_0000001000_high.mkv"
+        new_clip = sections / "Zzarpend_0000000000_0000002000_high.mkv"
+        other_start = sections / "Zzarpend_0000000500_0000001000_high.mkv"
+        def plan_for(clip: Path) -> Path:
+            return plans / f"{aid.outpaint_basename(clip.name, '16:9', 1280, 704, crop, False, 'chunks')}.csv"
+        old_plan, new_plan, other_plan = plan_for(old_clip), plan_for(new_clip), plan_for(other_start)
+        created = [old_clip, new_clip, other_start, old_plan, new_plan, other_plan]
+        source = f"intermediate/source_sections/{new_clip.name}"
+        try:
+            sections.mkdir(parents=True, exist_ok=True)
+            plans.mkdir(parents=True, exist_ok=True)
+            for clip in (old_clip, new_clip, other_start):
+                clip.write_bytes(b"")
+            guided = '0,0,480,42,13.013,"[{""frame_idx"": 9, ""image"": ""g.png""}]",true\n'
+            old_plan.write_text(chunk_header + guided, encoding="utf-8")
+            other_plan.write_text(chunk_header + guided, encoding="utf-8")
+            with (
+                mock.patch.object(server, "resolve_video_source", side_effect=lambda text: app.ROOT / text),
+                mock.patch.object(server, "outpaint_work_size_for_source", return_value=(1280, 704)),
+            ):
+                self.assertEqual(server.legacy_outpaint_chunk_manifests(source, values), [old_plan])
+                server.migrate_legacy_outpaint_chunk_manifest(source, values, new_plan)
+            self.assertEqual(new_plan.read_text(encoding="utf-8"), old_plan.read_text(encoding="utf-8"))
+        finally:
+            for path in created:
+                path.unlink(missing_ok=True)
+
+    def test_section_edges_snap_to_exact_frame_times(self) -> None:
+        fps = 24000 / 1001
+        # 35964 x 0.041708 is where a range input with a rounded step used to leave frame 35964.
+        self.assertEqual(server.snap_section_time("1499.986512", fps), "1499.998500")
+        self.assertEqual(server.snap_section_time("1499.9985", fps), "1499.998500")
+        self.assertEqual(server.snap_section_time(server.snap_section_time("1834.359548", fps), fps), "1834.374208")
+        for untouched in ("", "0", "not a time"):
+            self.assertEqual(server.snap_section_time(untouched, fps), untouched)
+        self.assertEqual(server.snap_section_time("12.3", 0.0), "12.3")
+
+    def test_moving_one_section_edge_leaves_the_other_edge_as_saved(self) -> None:
+        app.APP.settings["global"].update({"source": "input/example.mp4", "section_start": "300.172476", "section_end": "616.152284"})
+        with (
+            mock.patch.object(server, "video_metrics", return_value={"fps": 24000 / 1001}),
+            mock.patch.object(app.APP, "clear_derived_stage_inputs"),
+            mock.patch.object(app.APP, "hydrate_stage_inputs"),
+        ):
+            app.APP.update_settings("global", {"section_end": "700.0"})
+        self.assertEqual(app.APP.settings["global"]["section_start"], "300.172476")
+        self.assertEqual(app.APP.settings["global"]["section_end"], f"{round(700 * 24000 / 1001) * 1001 / 24000:.6f}")
+
+    def test_section_sliders_save_only_the_edge_that_moved(self) -> None:
+        scripts = Path(server.__file__).parent / "static" / "js"
+        actions = (scripts / "actions.js").read_text(encoding="utf-8")
+        overview = (scripts / "render-overview.js").read_text(encoding="utf-8")
+        self.assertNotIn("saveGlobalSection()", actions)
+        self.assertNotIn("'change', saveGlobalSection)", overview)
+
     def test_shot_redetection_keeps_edits_on_unchanged_shot_spans(self) -> None:
         with tempfile.TemporaryDirectory(dir=app.ROOT) as tmp_text:
             folder = Path(tmp_text)

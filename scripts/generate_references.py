@@ -334,21 +334,58 @@ def carry_over_rows(rows,previous,fps):
     """Keep a previous manifest row, edits and all, wherever re-detection found the same shot span.
 
     A re-rendered outpaint (one regenerated chunk, say) changes the video's bytes but rarely its
-    cuts, so prompts, fades, disabled shots and chosen references survive. Returns {index: row}."""
-    by_span={}
-    for old in previous:
-        try: by_span[(int(old.get('start_frame') or ''),int(old.get('end_frame') or ''))]=old
+    cuts, so prompts, fades, disabled shots and chosen references survive. Moving the section's
+    end only changes where the shot at the end stops, so that shot keeps its edits and takes its
+    new length. Returns {index: row}."""
+    by_span={}; by_start={}
+    for j,old in enumerate(previous):
+        try:
+            start=int(old.get('start_frame') or ''); end=int(old.get('end_frame') or ''); by_span[(start,end)]=old
+            by_start[start]=(old,end,j==len(previous)-1)
         except ValueError: pass
     kept={}
     for i,row in enumerate(rows):
         old=by_span.get((row.start_frame,row.end_frame))
-        if old is None: continue
+        if old is None:
+            moved,old_end,was_last=by_start.get(row.start_frame,(None,0,False))
+            # A last shot that merely got shorter was split by re-detection: that is a new shot.
+            if moved is None or not (i==len(rows)-1 or (was_last and row.end_frame>old_end)): continue
+            old={k:v for k,v in moved.items() if k not in ('end_frame','end')}
+            try:
+                if not row.start_frame<=int(old.get('selected_frame') or '')<row.end_frame: old.pop('selected_frame')
+            except ValueError: pass
         try: frame=int(old.get('selected_frame') or row.selected_frame)
         except ValueError: frame=row.selected_frame
         src=resolve_path(old['source_reference']) if old.get('source_reference') else None
         color=resolve_path(old['color_reference']) if old.get('color_reference') else row.color_reference
         rows[i]=ReferenceRow(row.index,row.start_frame,row.end_frame,frame,frame/fps,src,color); kept[i]=old
     return kept
+
+def keep_previous_cuts(shots,samples,previous,info,args):
+    """A longer section (same start, later end) is the old video plus frames it did not have: keep
+    the old cuts and look for new ones only near and after the old end.
+
+    Re-detecting the whole clip on a re-rendered outpaint moves cuts in dissolves and credits (a
+    few frames, or one found or lost), so every shot it re-cut lost its prompts and chosen
+    references. The old last shot keeps its start and runs to the first new cut. Different
+    detection settings still re-detect everything, as does a shorter section."""
+    spans=manifest_reference_rows(previous,info.fps) if previous else None
+    if not spans or spans[0].start_frame!=0 or any(a.end_frame!=b.start_frame for a,b in zip(spans,spans[1:])): return shots
+    old_end=spans[-1].end_frame
+    if old_end>=info.frame_count: return shots
+    min_frames=max(1,int(round(args.min_shot_seconds*info.fps)))
+    # The old detection could not see past its own end, so a cut just before it may be new.
+    look_from=max(spans[-1].start_frame+min_frames,old_end-max(1,int(round(args.boundary_dedupe_seconds*info.fps))))
+    new_cuts=[shot.start_frame for shot in shots if shot.start_frame>=look_from]
+    boundaries=[row.start_frame for row in spans]+new_cuts+[info.frame_count]
+    return [Shot(idx,start,end,[sample for sample in samples if start<=sample.frame<end]) for idx,(start,end) in enumerate(zip(boundaries,boundaries[1:]))]
+
+def detection_settings_match(manifest,args):
+    """The manifest was cut with today's detection settings (or predates signed manifests)."""
+    try: stored=json.loads(signature_path(manifest).read_text(encoding='utf-8-sig'))
+    except (OSError,ValueError): return True
+    now=json.loads(json.dumps({k:getattr(args,k) for k in DETECTION_ARGS}))
+    return all(stored.get(k)==v for k,v in now.items())
 
 def manifest_signature(args,source_path,fingerprint):
     return {'version':1,'generator':'generate_references.py/manifest','source_video':root_relative(source_path),'source_fingerprint':fingerprint,'reference_root':root_relative(args.reference_root),'color_reference_root':root_relative(args.color_reference_root),**{k:getattr(args,k) for k in DETECTION_ARGS}}
@@ -466,8 +503,13 @@ def main():
         print(f'Reuse shot manifest: {manifest}'); return 0
     samples=sample_video(source_path,info,args)
     shots=detect_shots(samples,info,args)
-    rows=build_rows(args,source_path,info,shots)
     _previous_source,previous_fields,previous_rows=read_manifest(manifest) if not args.force else ('',[],[])
+    if previous_rows and detection_settings_match(manifest,args):
+        kept_cuts=keep_previous_cuts(shots,samples,previous_rows,info,args)
+        if kept_cuts is not shots:
+            print(f'Section is longer than its shot list: kept its {len(previous_rows)} shot(s) as cut and detected cuts only in the new frames.')
+            shots=kept_cuts
+    rows=build_rows(args,source_path,info,shots)
     kept=carry_over_rows(rows,previous_rows,info.fps)
     if previous_rows: print(f'Kept {len(kept)} of {len(rows)} shot(s), with their edits, from the previous manifest (same frame span).')
     reused=sum(1 for row in rows if row.reused_color_from)

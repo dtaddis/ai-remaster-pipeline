@@ -1841,14 +1841,13 @@ async function saveGlobalPipelineOptions() {
   restoreScrollState(snap);
 }
 
-async function saveGlobalSection() {
-  await postJson('/api/settings', {
-    stage: 'global',
-    values: {
-      section_start: document.getElementById('sectionStart')?.value || '0',
-      section_end: document.getElementById('sectionEnd')?.value || '',
-    },
-  });
+// Only the edge that moved is sent. A range input rounds its value to its step, so sending the
+// other slider too would overwrite that edge's saved time with the rounded one.
+async function saveGlobalSection(edge) {
+  const values = edge === 'start'
+    ? { section_start: document.getElementById('sectionStart')?.value || '0' }
+    : { section_end: document.getElementById('sectionEnd')?.value || '' };
+  await postJson('/api/settings', { stage: 'global', values });
   state = await api(stateUrl());
   pruneSelected();
   updateOverviewDynamicStatus();
@@ -1893,7 +1892,7 @@ async function nudgeSectionBoundary(edge, frames) {
   slider.value = Math.min(max, Math.max(min, current + frames * step)).toFixed(6);
   const label = document.getElementById(labelId);
   if (label) label.textContent = formatSeconds(slider.value);
-  await saveGlobalSection();
+  await saveGlobalSection(edge);
 }
 
 async function markSourceSection(edge) {
@@ -1905,7 +1904,7 @@ async function markSourceSection(edge) {
   const label = document.getElementById(edge === 'start' ? 'sectionStartLabel' : 'sectionEndLabel');
   if (label) label.textContent = formatSeconds(target.value);
 
-  await saveGlobalSection();
+  await saveGlobalSection(edge);
 }
 
 async function browseGlobalSource() {

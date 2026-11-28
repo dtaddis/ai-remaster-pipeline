@@ -168,7 +168,7 @@ function overviewSectionPicker(global, source, playbackSource) {
   const fpsText = (state.source_info && (state.source_info.fps || state.source_info.frame_rate)) || '';
   const fps = Math.max(1, Number(String(fpsText).split(' ')[0]) || 24);
   const sliderMax = Math.max(duration, end, 1);
-  const frameStep = (1 / fps).toFixed(6);
+  const frameStep = String(1 / fps);
   return `
     <div class="section-picker">
       ${source ? `<video id="sourceSectionVideo" class="section-video" src="${media(playbackSource)}" controls preload="metadata"></video>` : ''}
@@ -203,8 +203,8 @@ function bindOverviewSectionControls() {
   const end = document.getElementById('sectionEnd');
   if (start) start.addEventListener('input', () => document.getElementById('sectionStartLabel').textContent = formatSeconds(start.value));
   if (end) end.addEventListener('input', () => document.getElementById('sectionEndLabel').textContent = formatSeconds(end.value));
-  if (start) start.addEventListener('change', saveGlobalSection);
-  if (end) end.addEventListener('change', saveGlobalSection);
+  if (start) start.addEventListener('change', () => saveGlobalSection('start'));
+  if (end) end.addEventListener('change', () => saveGlobalSection('end'));
 }
 
 function overviewActions() {

@@ -242,7 +242,7 @@ function updateOverviewSectionControlsFromState() {
   const sliderMax = Math.max(duration, startValue, endValue, 1);
   const fpsText = (state.source_info && (state.source_info.fps || state.source_info.frame_rate)) || '';
   const fps = Math.max(1, Number(String(fpsText).split(' ')[0]) || 24);
-  const step = (1 / fps).toFixed(6);
+  const step = String(1 / fps);
 
   start.max = String(sliderMax);
   end.max = String(sliderMax);
