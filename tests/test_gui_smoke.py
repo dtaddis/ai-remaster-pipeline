@@ -5619,6 +5619,20 @@ class GuiSmokeTests(unittest.TestCase):
 
             self.assertEqual(sig["extra_guides"][0]["image_fingerprint"]["sha256"], common.file_fingerprint(guide)["sha256"])
 
+            # The whole-run signature: a guide replaced by a new image at the same path (the
+            # manifest text unchanged) must still invalidate the stitched raw render.
+            manifest = folder / "chunks.csv"
+            manifest.write_text(
+                "chunk_index,start_frame,end_frame,guide_frames\n"
+                f"0,0,97,\"{json.dumps([{'frame_idx': 40, 'strength': 0.7, 'image': str(guide)}]).replace(chr(34), chr(34) * 2)}\"\n",
+                encoding="utf-8",
+            )
+            before = outpaint_video.raw_signature(args, workflow, prepared, chunk_manifest=manifest)
+            guide.write_bytes(b"a different guide")
+            after = outpaint_video.raw_signature(args, workflow, prepared, chunk_manifest=manifest)
+            self.assertEqual(before["chunk_manifest_fingerprint"]["sha256"], after["chunk_manifest_fingerprint"]["sha256"])
+            self.assertNotEqual(before, after)
+
     def test_outpaint_chunk_reused_when_identical_guides_move_folders(self) -> None:
         # A chunk rendered with guides outside ARP's folder, then recovered into imported/ (same
         # bytes, new path), was re-rendered because the signature compared guide paths.

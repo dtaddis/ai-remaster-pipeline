@@ -2652,6 +2652,21 @@ def patch_ephemeral_ltx_text_encoder(
     return prompt
 
 
+def chunk_manifest_guide_digests(chunk_manifest: Path) -> dict[str, str | None]:
+    """Content digest of every guide image the chunk manifest names, keyed by its path."""
+    with chunk_manifest.open("r", encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(line for line in handle if not line.startswith("#")))
+    digests: dict[str, str | None] = {}
+    for row in rows:
+        for guide in _guide_frames_from_row(row):
+            image = str(guide.get("image") or "").strip()
+            if not image or image in digests:
+                continue
+            path = Path(image) if Path(image).is_absolute() else ROOT / image
+            digests[image] = file_fingerprint(path)["sha256"] if path.is_file() else None
+    return dict(sorted(digests.items()))
+
+
 def raw_signature(args, workflow_path: Path, prepared: Path, seed: int | None = None, prompt_suffix: str = "", negative_suffix: str = "", guide_image: Path | None = None, extra_guides: "list[dict] | None" = None, auto_guide: bool = False, chunk_manifest: Path | None = None) -> dict[str, Any]:
     prompt_text = combine_prompt(args.prompt, prompt_suffix)
     negative_text = combine_prompt(args.negative_prompt, negative_suffix)
@@ -2739,6 +2754,12 @@ def raw_signature(args, workflow_path: Path, prepared: Path, seed: int | None = 
         "chunk_manifest": root_relative(chunk_manifest) if chunk_manifest else "",
         "chunk_manifest_fingerprint": file_fingerprint(chunk_manifest) if chunk_manifest and chunk_manifest.exists() else None,
     }
+    if chunk_manifest and chunk_manifest.exists():
+        # A guide replaced by a new image at the same path leaves the manifest text unchanged,
+        # so the whole-run signature must also cover what the guides contain.
+        guide_digests = chunk_manifest_guide_digests(chunk_manifest)
+        if guide_digests:
+            signature["chunk_guide_digests"] = guide_digests
     # LTX speed options that change the render. Recorded only when on, so renders made
     # before they existed stay valid. The int8 attention kernel is deliberately absent:
     # it matches PyTorch attention to ~1e-4 and should not re-render finished chunks.
