@@ -594,6 +594,9 @@ class PipelineApp:
             "encoding": "utf-8",
             "errors": "replace",
             "bufsize": 1,
+            # No worker reads input, but the ffmpeg they launch polls stdin for keys. Inheriting ARP's
+            # console let one stray key ("c") park ffmpeg at its "Enter command:" prompt for 9 hours.
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "env": child_env,
