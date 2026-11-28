@@ -14,6 +14,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
+
 from comfy_api import ensure_node_types, extract_output_files, object_info, queue_prompt_with_progress, wait_for_comfy
 from common import ROOT, copy_to_comfy_input, ffprobe_for, file_fingerprint, find_ffmpeg, load_local_config, newest_output as newest_comfy_output, replace_unless_identical, replace_with_retry, resolve_path, root_relative, safe_stem, resumable_output, split_matches_source, video_info, write_signature, write_split_sidecar
 from dependency_manager import (
@@ -418,6 +420,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cq-chunk-seconds", type=float, default=15.0, help="Longest source span per CQ render; chunks also split at --shot-manifest cuts, and longer shots split evenly. The author's workflow uses 153 frames at 30 fps (about 5 s).")
     parser.add_argument("--cq-continuity", type=float, default=1.0, help="How firmly a CQ chunk inside a shot starts from the previous chunk's render of their overlap (0-1), so colours and invented detail carry across; 0 renders every chunk independently. Raise --overlap-frames for a longer hand-over.")
     parser.add_argument("--cq-colour", choices=["model", "source"], default="model", help="Default for shots without their own cq_luma_only: model keeps the CQ render's colour (it can colourise black-and-white film); source keeps the source's colour and takes only brightness detail. Applied when delivering, so changing it never re-renders.")
+    parser.add_argument("--cq-fade-follow", dest="cq_fade_follow", action="store_true", default=False, help="Ease the CQ share down as a frame fades towards black, measured against its own shot's normal brightness, so CQ never invents a lattice on near-black fade frames. Night scenes keep full CQ. Applied when delivering, so changing it never re-renders.")
+    parser.add_argument("--no-cq-fade-follow", dest="cq_fade_follow", action="store_false")
     parser.add_argument("--cq-seed", type=int, default=42)
     parser.add_argument("--cq-prompt", default="", help="The CQ LoRA needs no prompt. It samples without CFG, so there is no negative prompt.")
     parser.add_argument("--chunk-seconds", type=float, default=6.0, help="Upscale in chunks of roughly this many seconds. Use 0 to send the whole clip.")
@@ -531,6 +535,129 @@ def blend_weight_expression(shots: list[dict[str, Any]], fps: float, default_str
     return expression
 
 
+# CQ follows fades: a frame at FADE_LOW of its shot's normal brightness or darker takes no CQ,
+# one at FADE_HIGH or brighter takes its full share, with a smoothstep between.
+FADE_LOW, FADE_HIGH = 0.15, 0.7
+# A shot's normal brightness is its 75th-percentile frame, but never below this (0-255 luma),
+# so an all-black shot counts as dark rather than as its own normal.
+FADE_REFERENCE_FLOOR = 20.0
+# A dark stretch is a fade only if some frame in it is this dark (0-255 mean luma). Fades in
+# old film typically reach 0-8; lighting dips and dark moments stay at 19 or brighter.
+FADE_BLACK = 12.0
+# At a Fade-marked boundary the shot list already says it is a fade, so a dark stretch reaching
+# it counts once some frame is this dark: some fades only reach a film's black of ~17.
+# A near-black shot there (its 75th percentile below this) is the tail or head of the fade and
+# is measured against its brighter Fade-linked neighbour rather than against itself.
+FADE_DIM = 24.0
+FADE_TOLERANCE = 0.02
+
+
+def frame_brightness(ffmpeg: str, source: Path, fps: float) -> list[float]:
+    """Mean luma (0-255, full range) of every frame, from a tiny decode."""
+    width, height = 64, 36
+    command = [
+        ffmpeg, "-v", "error", "-i", str(source), "-an",
+        "-vf", f"{frame_clock(fps)},scale={width}:{height}:flags=area,format=rgb24",
+        "-f", "rawvideo", "-",
+    ]
+    data = subprocess.run(command, check=True, capture_output=True).stdout
+    frame_bytes = width * height * 3
+    count = len(data) // frame_bytes
+    if not count:
+        return []
+    rgb = np.frombuffer(data[: count * frame_bytes], dtype=np.uint8).reshape(count, height * width, 3).astype(np.float32)
+    luma = rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+    return [float(value) for value in luma.mean(axis=1)]
+
+
+def fade_follow_weights(brightness: list[float], shots: list[dict[str, Any]]) -> list[float]:
+    """Per-frame CQ multiplier: 1 at a shot's normal brightness, easing to 0 as the frame fades to black."""
+    total = len(brightness)
+    spans = [(int(shot["start"]), min(total, int(shot["end"]))) for shot in shots] or [(0, total)]
+    weights = [1.0] * total
+    percentiles = [
+        float(np.percentile(np.asarray(brightness[start:end], dtype=np.float32), 75)) if end > start else 0.0
+        for start, end in spans
+    ]
+    # Fade-marked boundaries: the frame where the shot after a Fade-marked shot starts.
+    fade_bounds = [int(shots[index + 1]["start"]) for index in range(len(shots) - 1) if shots[index].get("fade")]
+    for index, (start, end) in enumerate(spans):
+        if end <= start:
+            continue
+        values = np.asarray(brightness[start:end], dtype=np.float32)
+        reference = percentiles[index]
+        if reference < FADE_DIM and shots:
+            # The black tail or head of a Fade-marked fade fades with its neighbour.
+            linked = [
+                percentiles[other] for other in (index - 1, index + 1)
+                if 0 <= other < len(spans) and shots[min(index, other)].get("fade")
+            ]
+            reference = max([reference, *linked])
+        reference = max(reference, FADE_REFERENCE_FLOOR)
+        ratio = np.clip((values / reference - FADE_LOW) / (FADE_HIGH - FADE_LOW), 0.0, 1.0)
+        for offset, t in enumerate(ratio):
+            weights[start + offset] = float(t * t * (3.0 - 2.0 * t))
+    # Only a stretch that reaches near-black is a fade (and only near-black grows the lattice);
+    # a lighting dip or a dark moment that stays visible keeps its full CQ share. A stretch that
+    # reaches a Fade-marked boundary (inside it or at either edge) only has to reach FADE_DIM.
+    frame = 0
+    while frame < total:
+        if weights[frame] >= 1.0:
+            frame += 1
+            continue
+        end = frame
+        while end + 1 < total and weights[end + 1] < 1.0:
+            end += 1
+        darkest = min(brightness[frame:end + 1])
+        at_fade_mark = any(frame <= bound <= end + 1 for bound in fade_bounds)
+        if darkest >= (FADE_DIM if at_fade_mark else FADE_BLACK):
+            weights[frame:end + 1] = [1.0] * (end + 1 - frame)
+        frame = end + 1
+    return weights
+
+
+def fade_follow_expression(weights: list[float], tolerance: float = FADE_TOLERANCE) -> str:
+    """The per-frame weights as a short piecewise-linear ffmpeg expression in N (1 outside the fades)."""
+    segments: list[tuple[int, int, float, float]] = []
+    total = len(weights)
+    frame = 0
+    while frame < total:
+        if weights[frame] >= 1.0 - tolerance / 2:
+            frame += 1
+            continue
+        run_end = frame
+        while run_end + 1 < total and weights[run_end + 1] < 1.0 - tolerance / 2:
+            run_end += 1
+        # Greedy straight lines through the run, each within the tolerance of every frame it covers.
+        start = frame
+        while start <= run_end:
+            end = start
+            while end + 1 <= run_end:
+                candidate = end + 1
+                a, b = weights[start], weights[candidate]
+                span = candidate - start
+                if all(abs(a + (b - a) * (n - start) / span - weights[n]) <= tolerance for n in range(start, candidate + 1)):
+                    end = candidate
+                else:
+                    break
+            segments.append((start, end, weights[start], weights[end]))
+            start = end + 1
+        frame = run_end + 1
+    expression = "1"
+    for start, end, a, b in reversed(segments):
+        if end == start:
+            value = f"{a:.5f}"
+        else:
+            value = f"({a:.5f}+({b - a:.5f})*(N-{start})/{end - start})"
+        expression = f"if(between(N,{start},{end}),{value},{expression})"
+    return expression
+
+
+def blend_frame_index(expression: str) -> str:
+    """A 0-based per-frame expression rewritten for ffmpeg's blend filter, whose N starts at 1."""
+    return re.sub(r"\bN\b", "(N-1)", expression)
+
+
 def blend_upscale_delivery(
     ffmpeg: str,
     source: Path,
@@ -542,15 +669,25 @@ def blend_upscale_delivery(
     shots: list[dict[str, Any]],
     default_strength: float,
     default_luma_only: bool = False,
+    fade_expression: str = "",
 ) -> None:
     """Mix the source and the AI upscale by each shot's strength.
 
     A luma-only shot keeps the source's colour: its chroma planes take no AI share, so a CQ
     render's invented or shifted colour never reaches the delivery while its detail does.
+    A fade expression (CQ follows fades) scales every plane's AI share frame by frame.
     """
     weight = blend_weight_expression(shots, fps, default_strength)
     chroma_shots = [dict(shot, strength=0.0 if shot.get("luma_only") else shot["strength"]) for shot in shots]
     chroma = blend_weight_expression(chroma_shots, fps, 0.0 if default_luma_only else default_strength)
+    if fade_expression and fade_expression != "1":
+        weight = f"({weight})*({fade_expression})"
+        chroma = f"({chroma})*({fade_expression})"
+    # The expressions count frames from 0, but ffmpeg's two-input blend numbers them from 1
+    # (N is the frame count after the frame arrives), so every per-frame weight would land one
+    # frame early: a black tail's last frame took the next shot's CQ share and flashed.
+    weight = blend_frame_index(weight)
+    chroma = blend_frame_index(chroma)
     luma_mix = f"A*(1-({weight}))+B*({weight})"
     chroma_mix = f"A*(1-({chroma}))+B*({chroma})"
     partial = output.with_suffix(output.suffix + ".blend.partial" + output.suffix)
@@ -1216,6 +1353,11 @@ def cq_default_luma_only(args: argparse.Namespace) -> bool:
     return upscale_method(args) == "ltx25cq" and str(getattr(args, "cq_colour", "model")) == "source"
 
 
+def cq_fade_follow(args: argparse.Namespace) -> bool:
+    """True when the CQ share eases down through fades to black (applied at delivery)."""
+    return upscale_method(args) == "ltx25cq" and bool(getattr(args, "cq_fade_follow", False))
+
+
 def cq_shot_cuts(args: argparse.Namespace, source: Path) -> list[int]:
     """Frames of ``source`` where a new shot starts, from the shot list; empty without one."""
     manifest = resolve_path(args.shot_manifest) if getattr(args, "shot_manifest", "") else None
@@ -1226,7 +1368,21 @@ def cq_shot_cuts(args: argparse.Namespace, source: Path) -> list[int]:
     shots = read_upscale_shots(manifest, frames, args.fps or float(info["fps"]), 1.0)
     # Shots past the end of a shorter input (an upscale preview clip) are clamped onto its last
     # frame; that is not a real cut, and a one-frame chunk there would be a wasted generation.
-    return sorted({int(shot["start"]) for shot in shots if 0 < int(shot["start"]) < frames - 1})
+    # A Fade-marked boundary (a dissolve or a fade through black) renders straight through, so
+    # CQ follows the transition instead of jumping at it, unless either shot needs its own CQ
+    # render (skipped, guided or anchored), which is looked up by these cuts.
+    return sorted({
+        int(shot["start"]) for index, shot in enumerate(shots)
+        if 0 < int(shot["start"]) < frames - 1 and not (index and cq_renders_through(shots[index - 1], shot))
+    })
+
+
+def cq_renders_through(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """True when CQ renders across the boundary between two neighbouring shots."""
+    def own_render(shot: dict[str, Any]) -> bool:
+        return bool(shot.get("cq_skip") or shot.get("guides") or int(shot.get("anchor_chunk") or 1) > 1)
+
+    return bool(before.get("fade")) and not own_render(before) and not own_render(after)
 
 
 def cq_working_rate_filter(mode: str) -> str:
@@ -2469,7 +2625,8 @@ def run(args: argparse.Namespace) -> int:
     final_sig = dict(sig)
     final_sig.update({
         # 8: video retimed by frame number, so it starts with the audio.
-        "version": 8,
+        # 9: per-frame blend weights on the right frame (blend's N starts at 1).
+        "version": 9,
         "blend_strength": float(args.blend_strength),
         "shot_manifest": root_relative(manifest) if manifest else "",
         "shot_manifest_fingerprint": file_fingerprint(manifest) if manifest and manifest.is_file() else None,
@@ -2477,6 +2634,11 @@ def run(args: argparse.Namespace) -> int:
     if method == "ltx25cq":
         # Colour is chosen at delivery (per shot), so it changes only this file, not the renders.
         final_sig["cq_luma_only"] = cq_default_luma_only(args)
+        if cq_fade_follow(args):
+            final_sig["cq_fade_follow"] = {
+                "low": FADE_LOW, "high": FADE_HIGH, "floor": FADE_REFERENCE_FLOOR, "black": FADE_BLACK, "tolerance": FADE_TOLERANCE,
+                "dim_at_fade_marks": FADE_DIM,
+            }
 
     if not args.force and resumable_output(
         output, final_sig, video_like=source, width=delivery_width, height=delivery_height
@@ -2559,12 +2721,18 @@ def run(args: argparse.Namespace) -> int:
             shot["luma_only"] = False
     strengths = [float(shot["strength"]) for shot in shots] or [default_strength]
     luma_only = [bool(shot["luma_only"]) for shot in shots] or [default_luma_only]
-    if all(abs(strength - 1.0) < 1e-9 for strength in strengths) and not any(luma_only):
+    fade_expression = "1"
+    if cq_fade_follow(args):
+        weights = fade_follow_weights(frame_brightness(ffmpeg, source, float(info["fps"])), shots)
+        fade_expression = fade_follow_expression(weights)
+        faded = sum(1 for weight in weights if weight < 1.0 - FADE_TOLERANCE / 2)
+        print(f"CQ follows fades: {faded} of {len(weights)} frames take a reduced CQ share", flush=True)
+    if all(abs(strength - 1.0) < 1e-9 for strength in strengths) and not any(luma_only) and fade_expression == "1":
         encode_upscale_delivery(ffmpeg, ai_output, output)
     else:
         blend_upscale_delivery(
             ffmpeg, source, ai_output, output, delivery_width, delivery_height,
-            float(info["fps"]), shots, default_strength, default_luma_only,
+            float(info["fps"]), shots, default_strength, default_luma_only, fade_expression,
         )
     write_signature(output, final_sig)
     print(f"Wrote upscaled video: {output}", flush=True)

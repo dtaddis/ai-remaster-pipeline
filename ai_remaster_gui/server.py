@@ -2528,6 +2528,7 @@ class PipelineApp:
             add(["--cq-short-edge", values.get("cq_short_edge") or "720"])
             add(["--cq-frame-rate", "retime" if values.get("cq_frame_rate") == "retime" else "resample"])
             add(["--cq-colour", "source" if values.get("cq_colour") == "source" else "model"])
+            add_bool_flags(cmd, values, ("cq_fade_follow",))
             add(["--cq-guide-strength", str(float(values.get("cq_guide_strength", "100") or 100) / 100.0)])
             add(["--cq-lora-strength", values.get("cq_lora_strength") or "1.0"])
             add(["--cq-chunk-seconds", values.get("cq_chunk_seconds") or "15"])

@@ -286,6 +286,7 @@ STAGES = (
             ("cq_short_edge", "CQ working short edge (px)", "number", "720"),
             ("cq_frame_rate", "CQ frame-rate handling", "select:resample|retime", "resample"),
             ("cq_colour", "CQ colour", "select:model|source", "model"),
+            ("cq_fade_follow", "CQ follows fades", "checkbox", "false"),
             ("cq_guide_strength", "CQ source fidelity", "range:0|100|1", "100"),
             ("cq_lora_strength", "CQ LoRA strength", "number", "1.0"),
             ("cq_chunk_seconds", "CQ max chunk seconds", "number", "15"),

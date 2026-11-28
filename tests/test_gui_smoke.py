@@ -7749,6 +7749,41 @@ class GuiSmokeTests(unittest.TestCase):
             args.shot_manifest = ""
             self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [])
 
+    def test_cq_renders_straight_through_fade_marked_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_text:
+            manifest = Path(tmp_text) / "shots.csv"
+            args = upscale_video.build_parser().parse_args(
+                ["--input", "input/example.mp4", "--method", "ltx25cq", "--shot-manifest", str(manifest)])
+            with mock.patch.object(upscale_video, "video_info", return_value={"frames": 300, "fps": 24.0}):
+                manifest.write_text(
+                    "start_frame,end_frame,fade_to_next,crossfade_seconds\n"
+                    "0,40,true,1\n40,60,true,1\n60,200,false,\n200,300,false,\n", encoding="utf-8")
+                self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [200])
+                # A shot with its own CQ render (here a skipped one) keeps its cuts.
+                manifest.write_text(
+                    "start_frame,end_frame,fade_to_next,crossfade_seconds,cq_skip\n"
+                    "0,40,true,1,\n40,60,true,1,true\n60,200,false,,\n200,300,false,,\n", encoding="utf-8")
+                self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [40, 60, 200])
+
+    def test_cq_follows_fade_marked_fades_that_only_reach_dim_black(self) -> None:
+        # Shot 1 fades from 100 to the film's black of 17; shot 2 is that black; shot 3 is normal.
+        fade = [100.0 - 83.0 * n / 19 for n in range(20)]
+        brightness = [100.0] * 40 + fade + [17.0] * 20 + [100.0] * 20
+        unmarked = [{"start": 0, "end": 60}, {"start": 60, "end": 80}, {"start": 80, "end": 100}]
+        self.assertEqual(upscale_video.fade_follow_weights(brightness, unmarked), [1.0] * 100)
+        marked = [dict(unmarked[0], fade=True), *unmarked[1:]]
+        weights = upscale_video.fade_follow_weights(brightness, marked)
+        self.assertEqual(weights[:40], [1.0] * 40)
+        self.assertLess(weights[59], 0.05)
+        # The black tail fades with the shot before it rather than taking a full share.
+        self.assertTrue(all(weight < 0.05 for weight in weights[60:80]))
+        self.assertEqual(weights[80:], [1.0] * 20)
+        # A dim moment by a Fade mark that stays above FADE_DIM is still not a fade.
+        dim = [100.0] * 40 + [30.0] * 20 + [100.0] * 20
+        self.assertEqual(
+            upscale_video.fade_follow_weights(dim, [{"start": 0, "end": 60, "fade": True}, {"start": 60, "end": 80}]),
+            [1.0] * 80)
+
     def test_cq_frame_rate_never_resamples_footage_faster_than_30fps(self) -> None:
         args = upscale_video.build_parser().parse_args(["--input", "input/example.mp4", "--method", "ltx25cq"])
 
@@ -8361,6 +8396,78 @@ class GuiSmokeTests(unittest.TestCase):
         blue, green, red = (float(frames[36][..., channel].mean()) for channel in range(3))
         # The next shot keeps the upscale's own colour.
         self.assertGreater(red - blue, 100)
+
+    def test_cq_blend_weights_change_on_the_shot_boundary_frame(self) -> None:
+        # ffmpeg's blend numbers frames from 1; the weights must still switch exactly at the cut.
+        try:
+            ffmpeg = common.find_ffmpeg("")
+        except Exception:
+            self.skipTest("FFmpeg is not available")
+        import cv2
+
+        with tempfile.TemporaryDirectory() as tmp_text:
+            folder = Path(tmp_text)
+            source = folder / "dark_source.mp4"
+            upscaled = folder / "bright_upscale.mkv"
+            output = folder / "delivery.mp4"
+            subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x202020:s=64x48:r=24",
+                            "-frames:v", "48", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+            subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0xE0E0E0:s=64x48:r=24",
+                            "-frames:v", "48", "-c:v", "ffv1", str(upscaled)], check=True)
+            shots = [
+                {"start": 0, "end": 24, "strength": 0.0, "fade": False, "crossfade_seconds": "", "luma_only": False},
+                {"start": 24, "end": 48, "strength": 1.0, "fade": False, "crossfade_seconds": "", "luma_only": False},
+            ]
+            upscale_video.blend_upscale_delivery(ffmpeg, source, upscaled, output, 64, 48, 24.0, shots, 1.0)
+            capture = cv2.VideoCapture(str(output))
+            means = []
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                means.append(float(frame.mean()))
+            capture.release()
+        self.assertEqual(len(means), 48)
+        self.assertLess(means[0], 60)
+        self.assertLess(means[23], 60)
+        self.assertGreater(means[24], 180)
+        self.assertGreater(means[47], 180)
+
+    def test_cq_follows_fades_eases_the_cq_share_out_only_as_a_shot_fades_to_black(self) -> None:
+        import re
+
+        # Shot 1: normal brightness 100, then a fade to black over its last 20 frames.
+        fade = [100.0 * (1 - n / 19) for n in range(20)]
+        # Shot 2: a night scene, dark all through (25), which must keep its full share.
+        brightness = [100.0] * 40 + fade + [25.0] * 30
+        shots = [{"start": 0, "end": 60}, {"start": 60, "end": 90}]
+        weights = upscale_video.fade_follow_weights(brightness, shots)
+        self.assertEqual(weights[:40], [1.0] * 40)
+        self.assertEqual(weights[60:], [1.0] * 30)
+        self.assertLess(weights[59], 0.01)
+        self.assertTrue(all(a >= b for a, b in zip(weights[40:60], weights[41:60])))
+        expression = upscale_video.fade_follow_expression(weights)
+        self.assertNotEqual(expression, "1")
+        # The expression reproduces every weight within its tolerance (its segments evaluated in Python).
+        segments = re.findall(
+            r"if\(between\(N,(\d+),(\d+)\),(?:\(([-\d.]+)\+\(([-\d.]+)\)\*\(N-\d+\)/(\d+)\)|([-\d.]+)),", expression,
+        )
+        self.assertTrue(segments)
+        for frame, weight in enumerate(weights):
+            value = 1.0
+            for start, end, base, slope, span, constant in segments:
+                if int(start) <= frame <= int(end):
+                    value = float(constant) if constant else float(base) + float(slope) * (frame - int(start)) / int(span)
+                    break
+            self.assertAlmostEqual(value, weight, delta=upscale_video.FADE_TOLERANCE + 1e-4)
+        self.assertEqual(upscale_video.fade_follow_expression([1.0] * 10), "1")
+        # A lighting dip to 20% of normal that never nears black is not a fade: full share.
+        dip = [100.0] * 20 + [20.0] * 10 + [100.0] * 20
+        self.assertEqual(upscale_video.fade_follow_weights(dip, [{"start": 0, "end": 50}]), [1.0] * 50)
+        args = upscale_video.build_parser().parse_args(["--input", "a.mp4", "--method", "ltx25cq", "--cq-fade-follow"])
+        self.assertTrue(upscale_video.cq_fade_follow(args))
+        args = upscale_video.build_parser().parse_args(["--input", "a.mp4", "--method", "flashvsr", "--cq-fade-follow"])
+        self.assertFalse(upscale_video.cq_fade_follow(args))
 
     def test_cq_luma_only_is_a_shot_list_column_inheriting_the_cq_colour_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_text:

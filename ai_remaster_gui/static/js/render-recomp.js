@@ -213,7 +213,7 @@ function upscaleMainFields(st) {
     // The CQ Enhancer restores at 720p; its finishing upscaler's own settings follow.
     backend = settings('upscale').cq_finish || 'flashvsr';
     fieldKeys.push(
-      'cq_finish', 'cq_base', 'cq_short_edge', 'cq_frame_rate', 'cq_colour', 'cq_guide_strength',
+      'cq_finish', 'cq_base', 'cq_short_edge', 'cq_frame_rate', 'cq_colour', 'cq_fade_follow', 'cq_guide_strength',
       'cq_lora_strength', 'cq_chunk_seconds', 'cq_continuity', 'cq_seed', 'cq_prompt',
     );
   }

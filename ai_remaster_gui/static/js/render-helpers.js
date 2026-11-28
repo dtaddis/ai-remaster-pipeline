@@ -220,6 +220,8 @@ const FIELD_DESCRIPTIONS = {
     'The LoRA expects 30 fps. Resample repeats frames to reach 30 fps, as the author’s workflow does. Retime plays the original frames at 30 fps, so motion looks faster to the model (25% faster for 24 fps footage). Either way every source frame comes back once, at the source frame rate.',
   'upscale.cq_colour':
     'CQ’s colour usually looks natural, but it can colourise black-and-white film and shift the hues of colour footage. Keep source colour takes only brightness detail from CQ and keeps the source’s colour, leaving colour to the Colorize stage. This is the default for every shot; each shot in Per-shot Upscale can override it. It is applied when the upscale is delivered, so changing it re-encodes the output but never re-renders CQ or the finishing upscaler.',
+  'upscale.cq_fade_follow':
+    'On near-black frames CQ can invent a fine cross-hatch lattice. With this on, each frame’s brightness is compared with its own shot’s normal brightness, and as a fade heads to black the CQ share eases to nothing (full share above 70% of normal, none below 15%), so fades darken exactly like the film and never show the lattice. Only a dark stretch that reaches near-black counts as a fade: lighting dips, dark moments and night scenes keep their full CQ. It is applied when the upscale is delivered, so changing it re-encodes the output but never re-renders CQ or the finishing upscaler.',
   'upscale.cq_guide_strength':
     'How strongly the source video conditions the CQ render. 100 is the author’s setting; lower values give the model more freedom to invent.',
   'upscale.cq_lora_strength':
