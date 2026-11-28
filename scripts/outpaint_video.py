@@ -3316,9 +3316,23 @@ def _cut_in_overlap(ffmpeg: str, chunk: Path, overlap: int) -> int | None:
     best = int(np.argmax(diffs))
     others = np.delete(diffs, best)
     baseline = float(np.median(others)) if others.size else 0.0
-    if diffs[best] >= 18.0 and diffs[best] >= 6.0 * max(baseline, 1.0):
+    # A cut is one change far above every other one in the overlap. Fast action right before a cut (someone lunging
+    # at the camera, ~11 per frame, then a 33 cut) keeps the median high, so a jump 2.5x the largest other change counts too.
+    runner_up = float(others.max()) if others.size else 0.0
+    if diffs[best] >= 18.0 and (diffs[best] >= 6.0 * max(baseline, 1.0) or diffs[best] >= 2.5 * max(runner_up, 1.0)):
         return best + 1
     return None
+
+
+def _cut_source(chunk: Path) -> Path:
+    """Where to look for a cut in ``chunk``'s overlap: its prepared input (the original frames) when it sits beside the
+    render. LTX can smear a render's first frames while it settles from the previous shot, which hides the cut there,
+    and the stitch then dissolved those smeared frames in before the cut."""
+    if chunk.name.startswith("raw_"):
+        prepared = chunk.with_name("prepared_" + chunk.stem[len("raw_"):] + ".mkv")
+        if prepared.exists():
+            return prepared
+    return chunk
 
 
 def _same_codec_as_pieces(ffmpeg: str, source: Path, intermediate_profile: str) -> bool:
@@ -3402,7 +3416,7 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
                 next_start = ranges[index + 1][1]
                 overlap = min(end_frame, total_frames) - next_start
                 if overlap > 1 and next_start >= cursor:
-                    cut = _cut_in_overlap(ffmpeg, chunks[index + 1], overlap)
+                    cut = _cut_in_overlap(ffmpeg, _cut_source(chunks[index + 1]), overlap)
                     if cut is not None and next_start + cut > cursor:
                         print(f"Stitch chunk {index + 1}: source cut at frame {next_start + cut} inside the overlap; switching to chunk {index + 2} there", flush=True)
                         needed = min(needed, next_start + cut - cursor)
