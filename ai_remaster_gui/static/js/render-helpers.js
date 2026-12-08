@@ -139,6 +139,25 @@ const FIELD_DESCRIPTIONS = {
     'Off: the composite comes out at the outpainting resolution, which is the usual way to keep working. On: the outpainted canvas is scaled up (or down) around the original source instead, so the source overlays it pixel for pixel at its native resolution, with any trim or extend taken into account. Only the generated sides are resampled; the source loses nothing but the re-encode. The feather width scales with the canvas.',
   'upscale.method':
     'FlashVSR is the fast refiner. SeedVR2 is a higher-quality one-step video restoration model with heavier VRAM requirements. LTX 2.5 uses a creative 2x Pixel Spatial Upscaler IC-LoRA. The CQ Enhancer is a strongly generative restoration pass at 720p, followed by one of the other upscalers; it can redraw faces. Preview identity-critical archival shots before a full run.',
+  'upscale.flashvsrplus_mode':
+    'FlashVSR+ runs outside ComfyUI in its own environment (tools/flashvsr_plus), untiled at the full target size. ' +
+    'Base is the quality model; Turbo swaps some attention layers for faster local attention.',
+  'upscale.flashvsrplus_chunk_seconds':
+    'Whole shots are grouped into chunks of up to this length, each saved as soon as it is finished. Stopping the stage, ' +
+    'or a crash, loses only the chunk in progress: running the stage again carries on from the next unfinished chunk. ' +
+    'Longer chunks mean fewer splits inside long shots but more work lost to a stop.',
+  'upscale.flashvsrplus_snap_to_cuts':
+    'Detect shot cuts once (cached) and join chunks only on cuts, so no shot loses its temporal context at a join. ' +
+    'A shot longer than a chunk is split into equal parts, crossfaded where they meet. Off: the film is split evenly, with crossfades.',
+  'upscale.flashvsrplus_blend_seconds':
+    'Where a long shot is split, both chunks render these frames (the later one after Overlap frames of warm-up) and ' +
+    'they are crossfaded, so the hand-over between the two renderings is gradual instead of a jump.',
+  'upscale.flashvsrplus_decode_every':
+    'Latents (4 frames each) decoded and saved per step. Larger is slightly faster but holds more frames in RAM.',
+  'upscale.flashvsrplus_cache_offload':
+    'auto keeps the attention cache on the GPU when it fits. Choose always if other programs hold VRAM and FlashVSR+ runs out of memory.',
+  'upscale.flashvsrplus_fast_encode':
+    'Encode finished frames with the faster working-codec setting. Only worth it if the CPU encoder, not the GPU, sets the pace.',
   'upscale.flashvsr_mode':
     'tiny = fastest, but its distilled decoder can smear fine motion such as lips. ' +
     'full = real VAE decoder with the best fidelity for faces and small movements, slowest. ' +
@@ -434,6 +453,10 @@ function selectOptionLabel(key, option) {
   if (key === 'generation_fps' && option === '24-fast') return '24 fps fast (original frames only)';
   if (key === 'generation_fps' && option === 'source') return 'Source frame rate';
   if (key === 'method' && option === 'flashvsr') return 'FlashVSR';
+  if (key === 'method' && option === 'flashvsrplus') return 'FlashVSR+';
+  if (key === 'cq_finish' && option === 'flashvsrplus') return 'FlashVSR+';
+  if (key === 'flashvsrplus_mode' && option === 'base') return 'Base (quality)';
+  if (key === 'flashvsrplus_mode' && option === 'turbo') return 'Turbo (faster)';
   if (key === 'method' && option === 'seedvr2') return 'SeedVR2';
   if (key === 'method' && option === 'ltx25') return 'LTX 2.5 Pixel Spatial (2x IC-LoRA)';
   if (key === 'method' && option === 'ltx25cq') return 'LTX 2.5 CQ Enhancer (generative restore)';

@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -16,8 +17,8 @@ from typing import Any, Callable
 
 import numpy as np
 
-from comfy_api import ensure_node_types, extract_output_files, object_info, queue_prompt_with_progress, wait_for_comfy
-from common import ROOT, copy_to_comfy_input, ffprobe_for, file_fingerprint, find_ffmpeg, load_local_config, newest_output as newest_comfy_output, replace_unless_identical, replace_with_retry, resolve_path, root_relative, safe_stem, resumable_output, split_matches_source, video_info, write_signature, write_split_sidecar
+from comfy_api import ensure_node_types, extract_output_files, free_comfy_models, object_info, queue_prompt_with_progress, wait_for_comfy
+from common import ROOT, copy_to_comfy_input, ffprobe_for, file_fingerprint, find_ffmpeg, load_local_config, newest_output as newest_comfy_output, replace_unless_identical, replace_with_retry, resolve_path, root_relative, safe_stem, resumable_output, signature_path, split_matches_source, video_info, write_signature, write_split_sidecar
 from dependency_manager import (
     LTX25_CQ_ENHANCER_LORA,
     LTX25_DEV_GGUF_MODEL,
@@ -52,10 +53,10 @@ DEFAULT_LTX25_NEGATIVE_PROMPT = (
 from stream_copy import copy_head, copy_join, count_video_packets, require_frames
 from intermediate_video import codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args, migrate_profile_name
 
-UPSCALE_METHODS = {"flashvsr", "seedvr2", "ltx25", "ltx25cq"}
+UPSCALE_METHODS = {"flashvsr", "flashvsrplus", "seedvr2", "ltx25", "ltx25cq"}
 # The CQ Enhancer restores at its working size; one of these then takes it to delivery size,
 # or "none" delivers it at that working size.
-CQ_FINISH_METHODS = ("flashvsr", "seedvr2", "ltx25", "lanczos", "none")
+CQ_FINISH_METHODS = ("flashvsr", "flashvsrplus", "seedvr2", "ltx25", "lanczos", "none")
 # The CQ LoRA was trained on 30 fps clips; its author warns other rates cause artefacts.
 CQ_FPS = 30.0
 CQ_DISTILLED_LORA_STRENGTH = 0.5
@@ -84,15 +85,95 @@ def delivery_audio_args(ffmpeg: str, media: Path) -> list[str]:
     return ["-c:a", "copy"] if probe.stdout.strip() == "aac" else ["-c:a", "aac", "-b:a", "320k"]
 
 
+# Long deliveries are encoded in segments of this many frames (about 5 minutes at 24 fps), kept
+# until the join, so a stopped 4K encode of a feature resumes instead of starting again.
+DELIVERY_SEGMENT_FRAMES = 7200
+
+
+def run_ffmpeg_with_progress(command: list[str], frames_before: int, frames: int, total: int, started: float, encoded_before: int) -> None:
+    """Run ffmpeg, printing "Delivery encode: done/total frames" about every 20 seconds."""
+    import time
+
+    last = 0.0
+    with subprocess.Popen([*command[:1], "-nostats", "-progress", "pipe:1", *command[1:]], stdout=subprocess.PIPE, text=True) as process:
+        for line in process.stdout:
+            if not line.startswith("frame="):
+                continue
+            try:
+                done = min(frames, int(line.split("=", 1)[1]))
+            except ValueError:
+                continue
+            now = time.monotonic()
+            if now - last < 20 and done < frames:
+                continue
+            last = now
+            rendered = encoded_before + done
+            rate = rendered / max(0.001, now - started)
+            remaining = (total - frames_before - done) / rate if rate > 0 else 0
+            hours, rest = divmod(int(remaining), 3600)
+            eta = f"{hours}h {rest // 60:02d}m" if hours else f"{rest // 60}m {rest % 60:02d}s"
+            print(f"Delivery encode: {frames_before + done}/{total} frames, {rate:.2f} fps, ETA {eta}", flush=True)
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, command)
+
+
 def encode_upscale_delivery(ffmpeg: str, ai_upscale: Path, output: Path) -> None:
+    import time
+
     partial = output.with_suffix(output.suffix + ".full.partial" + output.suffix)
     # Muxing AAC into the render's MKV starts its video 21 ms after the audio; copied into the
     # MP4 that became a whole frame. Retimed by frame number, video and audio both start at 0.
     fps = float(video_info(ai_upscale)["fps"])
+    total = count_video_packets(ffmpeg, ai_upscale)
+    started = time.monotonic()
+    if total <= DELIVERY_SEGMENT_FRAMES * 3 // 2:
+        run_ffmpeg_with_progress([
+            ffmpeg, "-y", "-i", str(ai_upscale), "-map", "0:v:0", "-map", "0:a?", "-vf", frame_clock(fps),
+            *delivery_codec_args(), *delivery_audio_args(ffmpeg, ai_upscale), "-movflags", "+faststart", str(partial),
+        ], 0, total, total, started, 0)
+        replace_with_retry(partial, output, "Full-strength upscaled output")
+        return
+    # Segments belong to this exact render: a re-stitched render changes its size or time stamp.
+    stat = ai_upscale.stat()
+    key = {"version": 1, "render": root_relative(ai_upscale), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "codec": delivery_codec_args()}
+    segment_dir = ROOT / ".cache" / "upscale_delivery" / safe_stem(output.stem)
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    count = max(1, round(total / DELIVERY_SEGMENT_FRAMES))
+    bounds = [round(index * total / count) for index in range(count + 1)]
+    segments: list[Path] = []
+    encoded = 0
+    print(f"Encoding the delivery MP4 in {count} resumable segment(s)", flush=True)
+    for index, (start, end) in enumerate(zip(bounds, bounds[1:])):
+        segment = segment_dir / f"segment_{index:03d}_{start:06d}_{end:06d}.mp4"
+        segments.append(segment)
+        stored = signature_path(segment)
+        try:
+            reusable = json.loads(stored.read_text(encoding="utf-8")) == key and count_video_packets(ffmpeg, segment) == end - start
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            reusable = False
+        if reusable:
+            print(f"Reuse delivery segment {index + 1}/{count}: frames {start}-{end}", flush=True)
+            continue
+        segment_partial = segment.with_name(segment.stem + ".partial.mp4")
+        seek = ["-ss", f"{(start - 0.5) / fps:.6f}"] if start else []
+        run_ffmpeg_with_progress([
+            ffmpeg, "-y", "-v", "error", *seek, "-i", str(ai_upscale), "-map", "0:v:0", "-an", "-frames:v", str(end - start),
+            "-vf", frame_clock(fps), *delivery_codec_args(), str(segment_partial),
+        ], start, end - start, total, started, encoded)
+        require_frames(ffmpeg, segment_partial, end - start, f"Delivery segment {index + 1}")
+        replace_with_retry(segment_partial, segment, f"Delivery segment {index + 1}")
+        write_signature(segment, key)
+        encoded += end - start
+    video_partial = output.with_suffix(output.suffix + ".video.partial.mp4")
+    print("Joining delivery segments and muxing audio", flush=True)
+    if not copy_join(ffmpeg, segments, video_partial, total, ["-f", "mp4"]):
+        raise RuntimeError("The delivery segments could not be joined; delete .cache/upscale_delivery for this output and run again.")
     subprocess.run([
-        ffmpeg, "-y", "-i", str(ai_upscale), "-map", "0:v:0", "-map", "0:a?", "-vf", frame_clock(fps),
-        *delivery_codec_args(), *delivery_audio_args(ffmpeg, ai_upscale), "-movflags", "+faststart", str(partial),
+        ffmpeg, "-y", "-v", "error", "-i", str(video_partial), "-i", str(ai_upscale), "-map", "0:v:0", "-map", "1:a?",
+        "-c:v", "copy", *delivery_audio_args(ffmpeg, ai_upscale), "-movflags", "+faststart", str(partial),
     ], check=True)
+    video_partial.unlink(missing_ok=True)
+    require_frames(ffmpeg, partial, total, "The delivery MP4")
     replace_with_retry(partial, output, "Full-strength upscaled output")
 
 
@@ -286,6 +367,23 @@ def signature(args: argparse.Namespace, source: Path, output_width: int, output_
             "fps": args.fps,
             "intermediate_profile": getattr(args, "intermediate_profile", "high"),
         }
+    if method == "flashvsrplus":
+        return {
+            "version": 2,
+            "tool": "upscale_video.py",
+            "method": "flashvsr_plus",
+            "source": root_relative(source),
+            "source_fingerprint": file_fingerprint(source),
+            "target_width": output_width,
+            "target_height": output_height,
+            **flashvsr_plus_model_settings(args),
+            "chunk_seconds": args.flashvsrplus_chunk_seconds,
+            "snap_to_cuts": bool(args.flashvsrplus_snap_to_cuts),
+            "blend_seconds": args.flashvsrplus_blend_seconds,
+            "overlap_frames": args.overlap_frames,
+            "fps": args.fps,
+            "intermediate_profile": getattr(args, "intermediate_profile", "high"),
+        }
     if method == "seedvr2":
         return {
             "version": 1,
@@ -378,6 +476,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flashvsr-kv-ratio", type=float, default=3.0, help="Attention memory budget, 1.0-3.0: 3.0 is highest quality, lower saves VRAM.")
     parser.add_argument("--flashvsr-local-range", type=int, choices=[9, 11], default=11, help="Temporal attention window: 11 is more stable, 9 keeps more fine motion (lips) and detail.")
     parser.add_argument("--flashvsr-seed", type=int, default=0)
+    parser.add_argument("--flashvsrplus-mode", choices=["base", "turbo"], default="base", help="FlashVSR+ preset: base is the quality model, turbo the faster hybrid-attention one.")
+    parser.add_argument("--flashvsrplus-seed", type=int, default=1)
+    parser.add_argument("--flashvsrplus-temporal-compression", type=int, choices=[1, 2, 4], default=4, help="Input frames per latent: 4 is normal; 2 or 1 keep more detail in fast motion and take 2-4x longer.")
+    parser.add_argument("--flashvsrplus-color-fix", dest="flashvsrplus_color_fix", action="store_true", default=True, help="Wavelet colour correction that keeps the source's colours.")
+    parser.add_argument("--no-flashvsrplus-color-fix", dest="flashvsrplus_color_fix", action="store_false")
+    parser.add_argument("--flashvsrplus-chunk-seconds", type=float, default=30.0, help="Longest resumable FlashVSR+ chunk; whole shots are grouped up to this. A stopped run loses at most the chunk in progress.")
+    parser.add_argument("--flashvsrplus-blend-seconds", type=float, default=1.0, help="Crossfade length where a shot longer than a chunk is split; both chunks render these frames.")
+    parser.add_argument("--flashvsrplus-snap-to-cuts", dest="flashvsrplus_snap_to_cuts", action="store_true", default=True, help="Join chunks only on shot cuts, so no shot loses its temporal context at a join (shots longer than a chunk are crossfaded).")
+    parser.add_argument("--no-flashvsrplus-snap-to-cuts", dest="flashvsrplus_snap_to_cuts", action="store_false")
+    parser.add_argument("--flashvsrplus-decode-every", type=int, default=8, help="Latents decoded per segment (multiple of 4). Larger is a little faster and needs more RAM.")
+    parser.add_argument("--flashvsrplus-cache-offload", choices=["auto", "never", "always"], default="auto", help="Attention cache residency; 'always' keeps it in RAM to save VRAM.")
+    parser.add_argument("--flashvsrplus-fast-encode", dest="flashvsrplus_fast_encode", action="store_true", default=False, help="Encode chunks with the faster working-codec setting, if encoding holds the GPU up.")
+    parser.add_argument("--no-flashvsrplus-fast-encode", dest="flashvsrplus_fast_encode", action="store_false")
     parser.add_argument("--seedvr2-model", default=DEFAULT_SEEDVR2_MODEL)
     parser.add_argument("--seedvr2-batch-size", type=int, default=5, help="Frames per SeedVR2 batch. Values in the 4n+1 sequence (1, 5, 9, ...) are supported; at least 5 enables temporal consistency.")
     parser.add_argument("--seedvr2-color-correction", choices=["wavelet", "adain", "none"], default="wavelet")
@@ -821,6 +932,323 @@ def flashvsr_run(args: argparse.Namespace, source: Path, partial: Path, output_w
     partial.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(produced, partial)
     return partial
+
+
+FLASHVSR_PLUS_DIR = ROOT / "tools" / "flashvsr_plus"
+FLASHVSR_PLUS_REPO = "https://github.com/OpenImagingLab/FlashVSR_Plus"
+# FlashVSR+ works on frames whose sides are multiples of this.
+FLASHVSR_PLUS_GRID = 128
+# Worker relaunches in a row that finish no chunk before the stage gives up.
+FLASHVSR_PLUS_RELAUNCHES = 3
+
+
+def flashvsr_plus_python() -> Path:
+    if os.name == "nt":
+        return FLASHVSR_PLUS_DIR / ".venv" / "Scripts" / "python.exe"
+    return FLASHVSR_PLUS_DIR / ".venv" / "bin" / "python"
+
+
+def require_flashvsr_plus(mode: str) -> None:
+    missing = [
+        str(path) for path in (
+            flashvsr_plus_python(),
+            FLASHVSR_PLUS_DIR / "ckpts" / mode / "dit.safetensors",
+            FLASHVSR_PLUS_DIR / "ckpts" / mode / "lq_proj_in.safetensors",
+            FLASHVSR_PLUS_DIR / "ckpts" / "TCDecoder.ckpt",
+        ) if not path.exists()
+    ]
+    if missing:
+        raise FileNotFoundError(
+            "FlashVSR+ is not installed. Run scripts\\install_flashvsr_plus.py with ARP's Python. Missing: " + ", ".join(missing)
+        )
+
+
+def flashvsr_plus_padding(width: int, height: int) -> dict[str, int]:
+    """Mirror padding that takes the delivery size up to FlashVSR+'s 128-pixel grid (cropped off again)."""
+    grid = FLASHVSR_PLUS_GRID
+    padded_width = -(-width // grid) * grid
+    padded_height = -(-height // grid) * grid
+    top = (padded_height - height) // 2
+    left = (padded_width - width) // 2
+    return {"top": top, "bottom": padded_height - height - top, "left": left, "right": padded_width - width - left}
+
+
+def flashvsr_plus_chunk_plan(
+    total_frames: int, fps: float, chunk_seconds: float, cuts: list[int], warmup_frames: int, blend_frames: int,
+) -> list[tuple[int, int, int, int, int]]:
+    """(start, end, trim, head, tail) render ranges for FlashVSR+, joined only on shot cuts.
+
+    Whole shots are grouped into chunks of up to chunk_seconds, so a chunk boundary never cuts
+    across a shot's temporal context. A shot longer than that is split into equal parts; at each of
+    those joins both chunks render the same blend_frames frames (the later one after trim warm-up
+    frames, which are dropped), kept apart as the earlier chunk's tail and the later one's head and
+    crossfaded when the chunks are stitched, so the hand-over is gradual instead of a jump."""
+    if total_frames <= 0:
+        return []
+    limit = max(16, int(round(chunk_seconds * fps))) if chunk_seconds > 0 else total_frames
+    starts = sorted({int(cut) for cut in cuts if 0 < int(cut) < total_frames})
+    shots = list(zip([0, *starts], [*starts, total_frames]))
+    # Pieces of at most `limit` frames; True marks a piece that continues the shot before it.
+    pieces: list[tuple[int, int, bool]] = []
+    for begin, end in shots:
+        parts = max(1, -(-(end - begin) // limit))
+        for part in range(parts):
+            pieces.append((begin + (end - begin) * part // parts, begin + (end - begin) * (part + 1) // parts, part > 0))
+    groups: list[list[int]] = []
+    for begin, end, continues in pieces:
+        if groups and not continues and end - groups[-1][0] <= limit:
+            groups[-1][1] = end
+        else:
+            groups.append([begin, end, continues])
+    plan = []
+    for index, (begin, end, continues) in enumerate(groups):
+        trim = head = tail = 0
+        if continues:
+            head = max(0, min(int(blend_frames), end - begin - 1))
+            trim = max(0, min(int(warmup_frames), begin))
+        if index + 1 < len(groups) and groups[index + 1][2]:
+            nxt_begin, nxt_end = groups[index + 1][0], groups[index + 1][1]
+            tail = max(0, min(int(blend_frames), nxt_end - nxt_begin - 1))
+        plan.append((begin - trim, end + tail, trim, head, tail))
+    return plan
+
+
+def flashvsr_plus_cuts(args: argparse.Namespace, source: Path, source_fingerprint: dict[str, Any]) -> list[int]:
+    """Shot starts in the source (cached per source), for chunk joins on cuts."""
+    if not args.flashvsrplus_snap_to_cuts:
+        return []
+    cache = ROOT / ".cache" / "upscale_cuts" / f"{safe_stem(source.name)}_cuts.json"
+    key = {"version": 1, "size": source_fingerprint.get("size"), "sha256": source_fingerprint.get("sha256")}
+    try:
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        if stored.get("key") == key:
+            return [int(cut) for cut in stored.get("cuts", [])]
+    except (OSError, ValueError, TypeError):
+        pass
+    print("Detecting shot cuts so FlashVSR+ chunks join on them (one pass over the video, cached)...", flush=True)
+    from qwen_seed_guides import detect_shot_start_frames
+
+    cuts = [frame for frame in detect_shot_start_frames(source) if frame > 0]
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"key": key, "cuts": cuts}, indent=2) + "\n", encoding="utf-8")
+    print(f"Found {len(cuts)} shot cut(s).", flush=True)
+    return cuts
+
+
+def flashvsr_plus_model_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """The settings that change FlashVSR+'s pixels (and so each chunk's signature)."""
+    return {
+        "mode": args.flashvsrplus_mode,
+        "seed": args.flashvsrplus_seed,
+        "temporal_compression": args.flashvsrplus_temporal_compression,
+        "color_correction": bool(args.flashvsrplus_color_fix),
+    }
+
+
+def flashvsr_plus_chunk_signature(
+    args: argparse.Namespace, source_fingerprint: dict[str, Any], chunk: tuple[int, int, int, int, int], width: int, height: int,
+) -> dict[str, Any]:
+    return {
+        "version": 2,
+        "tool": "upscale_video.py",
+        "method": "flashvsr_plus",
+        "source_fingerprint": {key: source_fingerprint.get(key) for key in ("size", "sha256")},
+        "frames": list(chunk),
+        "target_width": width,
+        "target_height": height,
+        "intermediate_profile": CURRENT_INTERMEDIATE_PROFILE,
+        **flashvsr_plus_model_settings(args),
+    }
+
+
+def comfy_idle(comfy_url: str) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{comfy_url.rstrip('/')}/queue", timeout=5) as response:
+            state = json.load(response)
+    except Exception:
+        return False
+    return not state.get("queue_running") and not state.get("queue_pending")
+
+
+def flashvsr_plus_part_path(final: Path, part: str) -> Path:
+    """A chunk's head or tail frames, kept apart from its main file for the crossfade at a mid-shot join."""
+    return final.with_name(f"{final.stem}.{part}{final.suffix}")
+
+
+def flashvsr_plus_blend(ffmpeg: str, tail: Path, head: Path, output: Path, frames: int, fast_encode: bool) -> Path:
+    """Crossfade the earlier chunk's tail into the later chunk's head (the same source frames),
+    reusing an earlier blend made from the same two files."""
+    key = {
+        "version": 1,
+        "inputs": [[part.name, part.stat().st_size, part.stat().st_mtime_ns] for part in (tail, head)],
+        "frames": frames,
+        "codec": working_codec_args(fast=fast_encode),
+    }
+    sig = signature_path(output)
+    try:
+        if output.exists() and json.loads(sig.read_text(encoding="utf-8")) == key and count_video_packets(ffmpeg, output) == frames:
+            return output
+    except (OSError, ValueError):
+        pass
+    partial = output.with_name(output.stem + ".partial" + output.suffix)
+    weight = f"((N+0.5)/{frames})"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-y", "-nostdin", "-i", str(tail), "-i", str(head),
+        "-filter_complex", f"[0:v][1:v]blend=all_expr='A*(1-{weight})+B*{weight}':shortest=1[v]",
+        "-map", "[v]", "-frames:v", str(frames), "-an",
+        *working_codec_args(fast=fast_encode),
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        *working_container_args(partial), str(partial),
+    ], check=True)
+    require_frames(ffmpeg, partial, frames, "The FlashVSR+ crossfade")
+    os.replace(partial, output)
+    sig.write_text(json.dumps(key, indent=2) + "\n", encoding="utf-8")
+    return output
+
+
+def chunked_flashvsr_plus_run(
+    args: argparse.Namespace,
+    source: Path,
+    output: Path,
+    output_width: int,
+    output_height: int,
+    info: dict[str, Any],
+    source_fingerprint: dict[str, Any],
+    audio_source: Path | None = None,
+) -> None:
+    """Upscale with FlashVSR+ in its own environment, a chunk at a time. Finished chunks are kept
+    with their signatures, so a stopped or crashed run resumes from the first unfinished chunk."""
+    require_flashvsr_plus(args.flashvsrplus_mode)
+    ffmpeg = find_ffmpeg(args.ffmpeg)
+    audio_source = audio_source or source
+    rate = Fraction(args.fps or float(info["fps"])).limit_denominator(1001)
+    fps = float(rate)
+    # Exact, from the container: the worker reads every frame, so an estimate would not do.
+    total = count_video_packets(ffmpeg, source)
+    cuts = flashvsr_plus_cuts(args, source, source_fingerprint)
+    blend_frames = max(0, int(round(args.flashvsrplus_blend_seconds * fps)))
+    plan = flashvsr_plus_chunk_plan(total, fps, args.flashvsrplus_chunk_seconds, cuts, args.overlap_frames, blend_frames)
+    chunk_dir = (
+        ROOT / ".cache" / "upscale_chunks"
+        / f"{upscale_chunk_source_key(source)}_flashvsrplus_{output_width}x{output_height}_{int(args.flashvsrplus_chunk_seconds)}s"
+    )
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    blended = sum(1 for chunk in plan if chunk[3])
+    print(
+        f"Splitting upscaling into {len(plan)} chunk(s) of whole shots, up to {args.flashvsrplus_chunk_seconds:g}s each: "
+        f"{len(plan) - 1 - blended} join(s) on shot cuts, {blended} inside shots longer than that (crossfaded over {blend_frames} frames)",
+        flush=True,
+    )
+    digits = max(4, len(str(len(plan))))
+    finals = [
+        chunk_dir / f"final_{index:0{digits}d}_{start + trim + head:06d}_{end - tail:06d}.mkv"
+        for index, (start, end, trim, head, tail) in enumerate(plan)
+    ]
+    signatures = [flashvsr_plus_chunk_signature(args, source_fingerprint, chunk, output_width, output_height) for chunk in plan]
+    # Rendered frames each chunk keeps, its head and tail included (those are rendered twice).
+    kept = [end - start - trim for start, end, trim, _head, _tail in plan]
+
+    def finished(index: int) -> bool:
+        _start, _end, _trim, head, tail = plan[index]
+        final = finals[index]
+        return (
+            resumable_upscale_chunk(final, signatures[index], output_width, output_height)
+            and (not head or flashvsr_plus_part_path(final, "head").exists())
+            and (not tail or flashvsr_plus_part_path(final, "tail").exists())
+        )
+
+    def unfinished(announce: bool, force: bool) -> tuple[list[dict[str, Any]], int]:
+        pending: list[dict[str, Any]] = []
+        reused = 0
+        for index, (start, end, trim, head, tail) in enumerate(plan):
+            final = finals[index]
+            if not force and finished(index):
+                if announce:
+                    print(f"Reuse upscaled chunk: {final}", flush=True)
+                reused += kept[index]
+                continue
+            for path in (final, flashvsr_plus_part_path(final, "head"), flashvsr_plus_part_path(final, "tail")):
+                path.unlink(missing_ok=True)
+            pending.append({
+                "index": index, "start": start, "end": end, "trim": trim, "head": head, "tail": tail,
+                "output": str(final), "signature": signatures[index],
+            })
+        return pending, reused
+
+    pending, reused_frames = unfinished(True, bool(args.force))
+    padding = flashvsr_plus_padding(output_width, output_height)
+    job_path = chunk_dir / "job.json"
+    if pending:
+        print(
+            f"FlashVSR+ {args.flashvsrplus_mode}: {len(pending)} chunk(s) to render, {len(plan) - len(pending)} already done; "
+            f"model size {output_width + padding['left'] + padding['right']}x{output_height + padding['top'] + padding['bottom']}, "
+            f"delivered {output_width}x{output_height}. Live status: {chunk_dir / 'progress.json'}",
+            flush=True,
+        )
+        if comfy_idle(args.comfy_url):
+            # ComfyUI may still hold models from earlier stages; FlashVSR+ runs outside it and needs the VRAM.
+            free_comfy_models(args.comfy_url)
+    failures = 0
+    while pending:
+        job = {
+            "repo": str(FLASHVSR_PLUS_DIR),
+            "ffmpeg": ffmpeg,
+            "source": str(source),
+            "fps": f"{rate.numerator}/{rate.denominator}",
+            "source_width": int(info["width"]),
+            "source_height": int(info["height"]),
+            "scaled_width": output_width,
+            "scaled_height": output_height,
+            "pad": padding,
+            "codec_args": working_codec_args(fast=args.flashvsrplus_fast_encode),
+            "container_args": working_container_args(chunk_dir / "x.mkv"),
+            "model": {
+                **flashvsr_plus_model_settings(args),
+                "decode_every": args.flashvsrplus_decode_every,
+                "cache_offload_mode": args.flashvsrplus_cache_offload,
+            },
+            "total_frames": sum(kept),
+            "reused_frames": reused_frames,
+            "chunk_count": len(plan),
+            "status_path": str(chunk_dir / "progress.json"),
+            "chunks": pending,
+        }
+        job_path.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
+        result = subprocess.run([str(flashvsr_plus_python()), "-u", str(ROOT / "scripts" / "flashvsr_plus_worker.py"), str(job_path)])
+        remaining, reused_frames = unfinished(False, False)
+        if result.returncode == 0 and not remaining:
+            break
+        # A crashed worker (a CUDA error can leave its GPU context unusable) is started again
+        # on the chunks still to do; it gives up only when relaunches stop finishing chunks.
+        failures = 0 if len(remaining) < len(pending) else failures + 1
+        if result.returncode == 4 or failures >= FLASHVSR_PLUS_RELAUNCHES:
+            raise RuntimeError(
+                f"FlashVSR+ stopped (exit {result.returncode}); finished chunks are kept, so running the stage again resumes."
+            )
+        print(
+            f"FlashVSR+ worker stopped (exit {result.returncode}) with {len(remaining)} chunk(s) left; "
+            f"starting it again ({failures}/{FLASHVSR_PLUS_RELAUNCHES} without progress).",
+            flush=True,
+        )
+        pending = remaining
+    missing = [path.name for index, path in enumerate(finals) if not finished(index)]
+    if missing:
+        raise RuntimeError(f"FlashVSR+ finished without {len(missing)} chunk(s), e.g. {missing[0]}")
+    pieces: list[Path] = []
+    for index, final in enumerate(finals):
+        head = plan[index][3]
+        if head:
+            print(f"Crossfading the mid-shot join before chunk {index + 1} over {head} frames", flush=True)
+            pieces.append(flashvsr_plus_blend(
+                ffmpeg, flashvsr_plus_part_path(finals[index - 1], "tail"), flashvsr_plus_part_path(final, "head"),
+                chunk_dir / f"blend_{index:0{digits}d}.mkv", head, args.flashvsrplus_fast_encode,
+            ))
+        pieces.append(final)
+    if output.exists():
+        output.unlink()
+    stitch_chunks(ffmpeg, pieces, audio_source, output)
 
 
 def seedvr2_generation_resolution(output_width: int, output_height: int) -> int:
@@ -2282,11 +2710,22 @@ def normalize_chunk(ffmpeg: str, source: Path, target: Path, width: int, height:
 def mux_audio(ffmpeg: str, video_source: Path, audio_source: Path, output: Path) -> None:
     partial = output.with_suffix(output.suffix + ".mux.partial" + output.suffix)
     print("Muxing original audio into upscaled video", flush=True)
+    # Trim the audio to the video's length instead of using -shortest: with stream copy, -shortest dropped
+    # the last video frame when the audio ran a few ms longer (MDG 1440p, 7 Dec 2026: 89737 of 89738).
+    frames = count_video_packets(ffmpeg, video_source)
+    rate = subprocess.run(
+        [ffprobe_for(ffmpeg), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(video_source)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    num, _, den = rate.partition("/")
+    duration = frames * float(den or 1) / float(num)
     command = [
         ffmpeg,
         "-y",
         "-i",
         str(video_source),
+        "-t",
+        f"{duration:.6f}",
         "-i",
         str(audio_source),
         "-map",
@@ -2297,11 +2736,11 @@ def mux_audio(ffmpeg: str, video_source: Path, audio_source: Path, output: Path)
         "copy",
         "-c:a",
         "copy",
-        "-shortest",
         *working_container_args(partial),
         str(partial),
     ]
     subprocess.run(command, check=True)
+    require_frames(ffmpeg, partial, frames, "The upscaled video with its audio")
     replace_with_retry(partial, output, "Upscaled output")
 
 
@@ -2586,6 +3025,7 @@ def pre_downscale_source(ffmpeg: str, args: argparse.Namespace, source: Path, ou
 
 BACKEND_LABELS = {
     "flashvsr": "FlashVSR",
+    "flashvsrplus": "FlashVSR+",
     "seedvr2": "SeedVR2",
     "ltx25": "LTX 2.5 Pixel Spatial IC-LoRA",
     "lanczos": "Lanczos",
@@ -2703,6 +3143,11 @@ def run(args: argparse.Namespace) -> int:
             )
         elif backend == "lanczos":
             lanczos_upscale_run(find_ffmpeg(args.ffmpeg), processing_source, ai_output, output_width, output_height, source)
+        elif backend == "flashvsrplus":
+            chunked_flashvsr_plus_run(
+                backend_args, processing_source, ai_output, output_width, output_height,
+                processing_info, processing_fingerprint, audio_source=source,
+            )
         else:
             chunked_standard_upscale_run(
                 backend_args, processing_source, ai_output, output_width, output_height,

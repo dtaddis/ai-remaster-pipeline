@@ -5505,14 +5505,22 @@ class GuiSmokeTests(unittest.TestCase):
 
             with (
                 mock.patch.object(upscale_video.subprocess, "run") as run,
+                mock.patch.object(upscale_video, "count_video_packets", return_value=48),
+                mock.patch.object(upscale_video, "require_frames") as require,
                 mock.patch.object(upscale_video, "replace_with_retry") as replace,
             ):
+                run.return_value.stdout = "24000/1001\n"
                 upscale_video.mux_audio("ffmpeg", video_source, audio_source, output)
 
         expected_partial = output.with_suffix(output.suffix + ".mux.partial" + output.suffix)
         command = run.call_args.args[0]
         self.assertEqual(Path(command[-1]), expected_partial)
         self.assertNotEqual(Path(command[-1]), video_source)
+        # -shortest with stream copy dropped the video's last frame; the audio is trimmed to the video instead.
+        self.assertNotIn("-shortest", command)
+        self.assertEqual(command[command.index("-t") + 1], f"{48 * 1001 / 24000:.6f}")
+        self.assertLess(command.index("-t"), command.index(str(audio_source)))
+        require.assert_called_once_with("ffmpeg", expected_partial, 48, "The upscaled video with its audio")
         replace.assert_called_once_with(expected_partial, output, "Upscaled output")
 
     def test_write_manifest_details_skips_identical_content(self) -> None:

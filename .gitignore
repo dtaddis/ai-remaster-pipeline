@@ -43,6 +43,7 @@ venv/
 *.log
 /tools/comfyui/
 /tools/realbasicvsr/
+/tools/flashvsr_plus/
 /tmp*/
 
 # Accidental mirrored absolute paths from local Windows runs

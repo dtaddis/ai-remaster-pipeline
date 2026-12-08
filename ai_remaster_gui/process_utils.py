@@ -175,6 +175,34 @@ def upscale_chunk_progress(text: str) -> dict[str, int]:
     }
 
 
+FLASHVSR_PLUS_PROGRESS = re.compile(
+    r"^FlashVSR\+ progress: chunk (?P<chunk>\d+/\d+) frame (?P<frame>\d+)/(?P<frames>\d+); "
+    r"total (?P<done>\d+)/(?P<total>\d+) frames \((?P<percent>[\d.]+)%\); (?P<fps>[\d.]+) fps; ETA (?P<eta>.+)$"
+)
+DELIVERY_PROGRESS = re.compile(r"^Delivery encode: (?P<done>\d+)/(?P<total>\d+) frames(?:.*?ETA (?P<eta>.+))?$")
+
+
+def flashvsr_plus_progress(text: str) -> dict | None:
+    """The FlashVSR+ worker's latest progress line, which counts frames over the whole film,
+    reused chunks included, and carries its own ETA from this run's rendering speed."""
+    for line in reversed(text.splitlines()):
+        match = FLASHVSR_PLUS_PROGRESS.match(line.strip())
+        if match:
+            values = match.groupdict()
+            total = max(1, int(values["total"]))
+            return {**values, "fraction": min(1.0, int(values["done"]) / total)}
+    return None
+
+
+def delivery_progress(text: str) -> dict | None:
+    for line in reversed(text.splitlines()):
+        match = DELIVERY_PROGRESS.match(line.strip())
+        if match:
+            values = match.groupdict()
+            return {**values, "fraction": min(1.0, int(values["done"]) / max(1, int(values["total"])))}
+    return None
+
+
 def spatial_tile_grid(width: int, height: int, tile_size: int, overlap: int) -> tuple[int, int]:
     """Return the number of overlapping spatial tiles needed to cover a frame."""
     tile = max(1, int(tile_size))

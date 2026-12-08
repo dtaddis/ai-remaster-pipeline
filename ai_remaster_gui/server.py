@@ -65,9 +65,11 @@ from .project_io import (
 )
 from .process_utils import (
     count_lines_matching,
+    delivery_progress,
     download_eta_label,
     download_progress_status,
     first_int_after,
+    flashvsr_plus_progress,
     format_duration,
     install_progress_status,
     marker_progress_status,
@@ -935,6 +937,8 @@ class PipelineApp:
                 ("splitting upscaling into", 8, "Splitting into chunks"),
                 ("queueing flashvsr", 20, "Queueing FlashVSR in ComfyUI"),
                 ("queueing seedvr2", 20, "Queueing SeedVR2 in ComfyUI"),
+                ("detecting shot cuts so flashvsr+", 3, "Detecting shot cuts for chunk joins"),
+                ("chunk(s) to render", 9, "Loading FlashVSR+"),
                 ("queued comfyui prompt", 40, "Queued in ComfyUI"),
                 ("sending prompt nodes", 42, "Sending FlashVSR prompt"),
                 ("sending seedvr2 prompt nodes", 42, "Sending SeedVR2 prompt"),
@@ -996,6 +1000,20 @@ class PipelineApp:
                     label = f"Upscale chunk {chunk['current']}/{chunk['total']} rendering in ComfyUI ({chunk['done']} done{tile_note}){eta}"
                 else:
                     label = f"Upscale chunk {chunk['current']}/{chunk['total']} ({chunk['done']} done{tile_note}){eta}"
+            plus = flashvsr_plus_progress(upscale_log)
+            if plus and percent < 94 and "stitching upscaled chunks" not in upscale_lower:
+                # The worker counts frames over the whole film (reused chunks included) and times
+                # only this run's rendering, so its ETA holds up after a resume.
+                percent = min(94, 10 + int(plus["fraction"] * 84))
+                label = (
+                    f"FlashVSR+ chunk {plus['chunk']} ({plus['frame']}/{plus['frames']} frames); "
+                    f"film {int(plus['done']):,}/{int(plus['total']):,} frames ({plus['percent']}%), "
+                    f"{plus['fps']} fps, ETA {plus['eta']}"
+                )
+            delivery = delivery_progress(upscale_log)
+            if delivery and "wrote upscaled video" not in upscale_lower:
+                percent = 98 if delivery["fraction"] >= 1 else min(97, 94 + int(delivery["fraction"] * 3))
+                label = f"Encoding delivery MP4: {int(delivery['done']):,}/{int(delivery['total']):,} frames" + (f", ETA {delivery['eta']}" if delivery.get("eta") else "")
             if cq_phase == "enhance":
                 percent = min(49, percent // 2)
                 label = "CQ enhance: " + label.replace("Upscale chunk", "chunk")
@@ -2528,6 +2546,15 @@ class PipelineApp:
         add(["--flashvsr-sparse-ratio", values.get("flashvsr_sparse_ratio") or "2.0"])
         add(["--flashvsr-kv-ratio", values.get("flashvsr_kv_ratio") or "3.0"])
         add(["--flashvsr-seed", values.get("flashvsr_seed", "0")])
+        add(["--flashvsrplus-mode", "turbo" if values.get("flashvsrplus_mode") == "turbo" else "base"])
+        add(["--flashvsrplus-seed", values.get("flashvsrplus_seed") or "1"])
+        add(["--flashvsrplus-temporal-compression", values.get("flashvsrplus_temporal_compression") or "4"])
+        add(["--flashvsrplus-chunk-seconds", values.get("flashvsrplus_chunk_seconds") or "30"])
+        add(["--flashvsrplus-blend-seconds", values.get("flashvsrplus_blend_seconds") or "1"])
+        add(["--flashvsrplus-decode-every", values.get("flashvsrplus_decode_every") or "8"])
+        add(["--flashvsrplus-cache-offload", values.get("flashvsrplus_cache_offload") or "auto"])
+        add_bool_flags(cmd, values, ("flashvsrplus_color_fix", "flashvsrplus_snap_to_cuts"), "true")
+        add_bool_flags(cmd, values, ("flashvsrplus_fast_encode",))
         add(["--seedvr2-model", values.get("seedvr2_model", "seedvr2_ema_3b_fp8_e4m3fn.safetensors")])
         add(["--seedvr2-batch-size", values.get("seedvr2_batch_size", "5")])
         add(["--seedvr2-color-correction", values.get("seedvr2_color_correction", "wavelet")])
@@ -3424,8 +3451,8 @@ def upscale_target_size(values: dict[str, str]) -> tuple[int, int]:
     return max(2, width), max(2, height)
 
 
-UPSCALE_METHODS = {"flashvsr", "seedvr2", "ltx25", "ltx25cq"}
-CQ_FINISH_METHODS = {"flashvsr", "seedvr2", "ltx25", "lanczos", "none"}
+UPSCALE_METHODS = {"flashvsr", "flashvsrplus", "seedvr2", "ltx25", "ltx25cq"}
+CQ_FINISH_METHODS = {"flashvsr", "flashvsrplus", "seedvr2", "ltx25", "lanczos", "none"}
 
 
 def upscale_cq_finish(values: dict[str, str]) -> str:
