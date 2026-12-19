@@ -2573,6 +2573,7 @@ class PipelineApp:
         if method == "ltx25cq":
             add(["--cq-finish", upscale_cq_finish(values)])
             add(["--cq-base", "dev" if values.get("cq_base") == "dev" else "distilled"])
+            add(["--cq-sampling", "karras" if values.get("cq_sampling") == "karras" else "ancestral"])
             add(["--cq-short-edge", values.get("cq_short_edge") or "720"])
             add(["--cq-frame-rate", "retime" if values.get("cq_frame_rate") == "retime" else "resample"])
             add(["--cq-colour", "source" if values.get("cq_colour") == "source" else "model"])

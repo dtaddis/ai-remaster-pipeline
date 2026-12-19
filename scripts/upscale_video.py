@@ -37,6 +37,9 @@ config = load_local_config()
 SOURCE_SECTION_STEM_RE = re.compile(r"^(?P<prefix>.+)_(?P<start>\d{10})_(?P<end>\d{10})$")
 ARP_ARTIFACT_STEM_RE = re.compile(r"^(?P<prefix>.+)_(?P<tag>outpaint|recomp|color|audio)_[0-9a-f]{8}$")
 LTX25_SIGMAS = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+# The CQ Enhancer V2 workflow of December 2026 samples with plain Euler on a Karras schedule,
+# which its author found more colour-neutral and closer to the source than the recipe above.
+CQ_KARRAS_STEPS = 8
 DEFAULT_LTX25_PROMPT = (
     "A modern high-resolution live-action video, professionally photographed with a contemporary "
     "cinema camera and a sharp modern lens. Re-render the scene with crisp natural facial features, "
@@ -288,6 +291,8 @@ ADVANCED_DEFAULTS = {
 
 def cq_signature(args: argparse.Namespace, source: Path, width: int, height: int) -> dict[str, Any]:
     """Identity of the CQ enhance pass alone, shared by its chunks and its stitched render."""
+    # Only named when it is not the original recipe, so renders made before the choice existed stay valid.
+    sampling = {"sampling": args.cq_sampling} if args.cq_sampling != "ancestral" else {}
     return {
         "version": 1,
         "tool": "upscale_video.py",
@@ -312,6 +317,7 @@ def cq_signature(args: argparse.Namespace, source: Path, width: int, height: int
         "overlap_frames": args.overlap_frames,
         "fps": args.fps,
         "intermediate_profile": getattr(args, "intermediate_profile", "high"),
+        **sampling,
     }
 
 
@@ -523,6 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ltx25-negative-prompt", default=DEFAULT_LTX25_NEGATIVE_PROMPT)
     parser.add_argument("--cq-finish", choices=CQ_FINISH_METHODS, default="flashvsr", help="Upscaler that takes the CQ-enhanced render to the delivery size, using its own settings.")
     parser.add_argument("--cq-base", choices=["distilled", "dev"], default="distilled", help="distilled reuses the local distilled transformer; dev is the LoRA author's recipe (dev transformer + distilled LoRA at 0.5, about 25 GB of extra downloads).")
+    parser.add_argument("--cq-sampling", choices=["ancestral", "karras"], default="ancestral", help="ancestral is the original V2 recipe (Euler ancestral, distilled sigmas); karras is the author's December 2026 recipe (Euler, Karras, 8 steps), meant to keep colour more neutral and closer to the source.")
     parser.add_argument("--cq-lora", default=LTX25_CQ_ENHANCER_LORA)
     parser.add_argument("--cq-lora-strength", type=float, default=1.0)
     parser.add_argument("--cq-guide-strength", type=float, default=1.0, help="How strongly the source video conditions the CQ render; the author's workflow uses 1.")
@@ -1517,12 +1524,14 @@ def ltx_ic_lora_prompt(
     start_video: str = "",
     start_frames: int = 0,
     start_strength: float = 1.0,
+    karras_steps: int = 0,
 ) -> dict[str, Any]:
     """Build a video-only LTX 2.5 prompt that re-renders the loaded video through an IC-LoRA.
 
     The LoRA's reference_downscale_factor metadata sets the guide scale, so the same graph
     serves the 2x Pixel Spatial upscaler and the same-size CQ Enhancer. A start video
     (8n+1 frames) is written over the first latent frames, so the render continues from it.
+    ``karras_steps`` replaces ancestral Euler on the distilled sigmas with Euler on a Karras schedule.
     """
     graph = {
         "1": {
@@ -1636,6 +1645,12 @@ def ltx_ic_lora_prompt(
             },
         },
     }
+    if karras_steps > 0:
+        graph["13"]["inputs"]["sampler_name"] = "euler"
+        graph["14"] = {
+            "class_type": "BasicScheduler",
+            "inputs": {"model": ["3", 0], "scheduler": "karras", "steps": int(karras_steps), "denoise": 1.0},
+        }
     if distilled_lora:
         graph["19"] = {
             "class_type": "LoraLoaderModelOnly",
@@ -2142,6 +2157,7 @@ def cq_run(
         start_video=start_video,
         start_frames=locked[1] if locked else 0,
         start_strength=locked[2] if locked else 1.0,
+        karras_steps=CQ_KARRAS_STEPS if args.cq_sampling == "karras" else 0,
     )
     print(f"Sending LTX 2.5 CQ enhancer prompt nodes: {sorted(node['class_type'] for node in prompt.values())}", flush=True)
     history = queue_prompt_with_progress(args.comfy_url, prompt, args.poll_seconds, {"15", "17"})

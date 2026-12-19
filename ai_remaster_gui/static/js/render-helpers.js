@@ -233,6 +233,8 @@ const FIELD_DESCRIPTIONS = {
     'The CQ Enhancer restores detail at its working size (720p) without enlarging the picture. This upscaler then takes the restored video to the target size, using its own settings below. Lanczos keeps exactly what CQ produced. None delivers CQ’s render at its working size, ignoring the target size.',
   'upscale.cq_base':
     'Distilled reuses the LTX 2.5 transformer ARP already has. Dev + distilled LoRA at 0.5 is the LoRA author’s own recipe and may look more natural, but downloads about 25 GB on first use.',
+  'upscale.cq_sampling':
+    'How the CQ Enhancer generates. Euler + Karras is the author’s updated V2 recipe (December 2026), meant to keep colour more neutral and closer to the source, so separately rendered chunks match better. Euler ancestral is the original V2 recipe. Changing this re-renders the CQ pass and the upscale after it.',
   'upscale.cq_short_edge':
     'Short edge of the frame the CQ Enhancer works at, snapped to LTX’s 32 px grid. The LoRA was made for 720; larger sizes take much longer and are untested.',
   'upscale.cq_frame_rate':
@@ -465,6 +467,8 @@ function selectOptionLabel(key, option) {
   if (key === 'cq_finish' && option === 'ltx25') return 'LTX 2.5 Pixel Spatial (2x IC-LoRA)';
   if (key === 'cq_finish' && option === 'lanczos') return 'Lanczos resize (no AI)';
   if (key === 'cq_finish' && option === 'none') return 'None (keep CQ size)';
+  if (key === 'cq_sampling' && option === 'ancestral') return 'Euler ancestral (original V2 recipe)';
+  if (key === 'cq_sampling' && option === 'karras') return 'Euler + Karras, 8 steps (updated V2 recipe)';
   if (key === 'cq_base' && option === 'distilled') return 'Distilled (installed, faster)';
   if (key === 'cq_base' && option === 'dev') return 'Dev + distilled LoRA 0.5 (author recipe, +25 GB)';
   if (key === 'cq_colour' && option === 'model') return 'Use CQ’s colour';

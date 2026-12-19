@@ -7440,6 +7440,7 @@ class GuiSmokeTests(unittest.TestCase):
             "target_height": "2160",
             "cq_finish": "seedvr2",
             "cq_base": "dev",
+            "cq_sampling": "karras",
             "cq_short_edge": "720",
             "cq_frame_rate": "retime",
             "cq_colour": "model",
@@ -7456,6 +7457,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(command[command.index("--method") + 1], "ltx25cq")
         self.assertEqual(command[command.index("--cq-finish") + 1], "seedvr2")
         self.assertEqual(command[command.index("--cq-base") + 1], "dev")
+        self.assertEqual(command[command.index("--cq-sampling") + 1], "karras")
         self.assertEqual(command[command.index("--cq-frame-rate") + 1], "retime")
         self.assertEqual(command[command.index("--cq-colour") + 1], "model")
         self.assertEqual(command[command.index("--cq-guide-strength") + 1], "0.9")
@@ -7809,6 +7811,39 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertNotIn("19", prompt)
         class_types = {node["class_type"] for node in prompt.values()}
         self.assertNotIn("LTXVConcatAVLatent", class_types)
+
+    def test_cq_karras_sampling_changes_the_sampler_and_only_its_own_identity(self) -> None:
+        def build(*extra: str) -> tuple[dict, dict]:
+            args = upscale_video.build_parser().parse_args(["--input", "input/example.mp4", "--method", "ltx25cq", *extra])
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.mp4"
+                source.write_bytes(b"video")
+                sent: dict = {}
+                with mock.patch.object(upscale_video, "resolve_path", return_value=Path(tmp)), \
+                        mock.patch.object(upscale_video, "ensure_ltx25_cq_enhancer_models"), \
+                        mock.patch.object(upscale_video, "wait_for_comfy"), \
+                        mock.patch.object(upscale_video, "ensure_node_types"), \
+                        mock.patch.object(upscale_video, "copy_to_comfy_input", return_value="source.mp4"), \
+                        mock.patch.object(upscale_video, "extract_output_files", return_value=[]), \
+                        mock.patch.object(upscale_video, "newest_comfy_output", return_value=source), \
+                        mock.patch.object(upscale_video, "queue_prompt_with_progress", side_effect=lambda _url, prompt, *_rest: sent.update(prompt)):
+                    (Path(tmp) / "main.py").write_text("", encoding="utf-8")
+                    upscale_video.cq_run(args, source, Path(tmp) / "out" / "partial.mp4", 1280, 704, 153)
+                    return sent, upscale_video.cq_signature(args, source, 1280, 704)
+
+        original, original_sig = build()
+        karras, karras_sig = build("--cq-sampling", "karras")
+
+        self.assertEqual(original["13"]["inputs"]["sampler_name"], "euler_ancestral")
+        self.assertEqual(original["14"]["class_type"], "ManualSigmas")
+        # Renders made before the choice existed carry no sampling entry and must stay reusable.
+        self.assertNotIn("sampling", original_sig)
+        self.assertEqual(karras["13"]["inputs"]["sampler_name"], "euler")
+        self.assertEqual(karras["14"], {
+            "class_type": "BasicScheduler",
+            "inputs": {"model": ["3", 0], "scheduler": "karras", "steps": 8, "denoise": 1.0},
+        })
+        self.assertEqual(karras_sig["sampling"], "karras")
 
     def test_cq_enhancer_dev_base_stacks_the_distilled_lora_at_half_strength(self) -> None:
         args = upscale_video.build_parser().parse_args(["--input", "input/example.mp4", "--method", "ltx25cq", "--cq-base", "dev"])
