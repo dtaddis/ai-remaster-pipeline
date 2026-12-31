@@ -6748,12 +6748,14 @@ class GuiSmokeTests(unittest.TestCase):
                 }
             ]
             app.write_outpaint_chunk_rows(manifest, rows)
-            app.APP.settings["references"].update({"masked_workflow": app.rel(masked_workflow)})
             fake_state = {"manifest": app.rel(manifest), "rows": [{"index": 0, "fps": 24, "start": 0.0, "end": 1.0}]}
 
             with (
+                mock.patch.dict(app.APP.settings["references"], {"masked_workflow": app.rel(masked_workflow)}),
+                # Guide images are written under ROOT; keep them out of the real intermediate folder.
+                mock.patch.object(outpaint_guides, "ROOT", folder),
                 mock.patch.object(outpaint_guides, "outpaint_chunks_state", return_value=fake_state),
-                mock.patch.object(outpaint_guides, "pipeline_source_text", return_value="input/example.mp4"),
+                mock.patch.object(app.APP, "outpaint_source_for", return_value="input/example.mp4"),
                 mock.patch.object(outpaint_guides, "ensure_outpaint_prepared_canvas", return_value=prepared),
                 mock.patch.object(outpaint_guides, "chunk_frame_preview", return_value=app.rel(source_frame)),
             ):
