@@ -32,7 +32,7 @@ from common import (
     write_signature,
 )
 from dependency_manager import H3_COLOR_MODELS, H3_LICENSE_REQUIRED
-from intermediate_video import codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args
+from intermediate_video import codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args, joined_signature
 from stream_copy import copy_join, count_video_packets, require_frames
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
@@ -1294,6 +1294,7 @@ def run(args: argparse.Namespace) -> int:
     sig = signature(args, manifest, source_video, rows, override_indices=methods)
     if methods:
         sig["shot_methods"] = shot_methods_signature(args, methods)
+    sig.update(joined_signature(args.intermediate_profile))
     if not args.force and resumable_output(output, sig, width=target_width, height=target_height):
         print(f"Reuse colorized video: {output}", flush=True)
         return 0

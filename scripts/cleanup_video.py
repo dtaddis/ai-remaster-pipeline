@@ -37,7 +37,7 @@ from dependency_manager import ensure_cleanup_models
 from outpaint_video import chunk_ranges, patch_workflow, split_chunk, stitch_chunks
 from prepare_outpaint_input import probe_video
 from stream_copy import count_video_packets, stream_format
-from intermediate_video import audio_codec_args as intermediate_audio_codec_args, codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args, existing_comfy_render, vhs_inputs_for_profile
+from intermediate_video import audio_codec_args as intermediate_audio_codec_args, codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args, existing_comfy_render, joined_signature, vhs_inputs_for_profile
 import artifact_ids as aid
 
 
@@ -1039,7 +1039,8 @@ def prepare_ai_descratch(
         raw_chunks.append(normalized)
         print(f"AI DeScratch chunk {index + 1}/{len(ranges)} complete.", flush=True)
     stitched = work_dir / f"ai_propainter_stitched_v{AI_DESCRATCH_VERSION}_{width}x{height}.mkv"
-    stitch_chunks(ffmpeg, raw_chunks, ranges, stitched, fps, args.force, args.intermediate_profile)
+    # Always rebuilt: it has no signature of its own, and a kept file could predate a stitch fix.
+    stitch_chunks(ffmpeg, raw_chunks, ranges, stitched, fps, True, args.intermediate_profile)
     if int(probe_video(stitched).get("frames") or 0) < total_frames:
         raise RuntimeError("AI DeScratch stitched output is shorter than the source.")
     composite = work_dir / "ai_descratch_composite.mkv"
@@ -1462,12 +1463,14 @@ def main() -> int:
     info = probe_video(source)
     output = resolve_path(args.output) if args.output else default_output(source, args)
     sig = run_signature(source, workflow_path, args, info)
+    # The chunks sign ``sig`` alone, so a joining fix rebuilds the output without rendering them again.
+    output_sig = {**sig, **joined_signature(args.intermediate_profile)}
     delivery_width, delivery_height = (
         model_dimensions(int(info["width"]), int(info["height"]), args.dearchive_height)
         if args.dearchive else (int(info["width"]), int(info["height"]))
     )
     if not args.force and resumable_output(
-        output, sig, width=delivery_width, height=delivery_height, video_like=source
+        output, output_sig, width=delivery_width, height=delivery_height, video_like=source
     ):
         print(f"Reuse Clean Up output: {output}", flush=True)
         return 0
@@ -1499,7 +1502,7 @@ def main() -> int:
         finalize_output(ffmpeg, repaired_source, source, output, info, intermediate_profile=args.intermediate_profile)
         if args.save_scratch_mask and scratch_mask_preview is not None:
             save_scratch_mask_preview(ffmpeg, scratch_mask_preview, output, info)
-        write_signature(output, sig)
+        write_signature(output, output_sig)
         print(f"Wrote Clean Up video: {output}", flush=True)
         return 0
 
@@ -1565,7 +1568,7 @@ def main() -> int:
     finalize_output(ffmpeg, stitched, source, output, info, (width, height), args.intermediate_profile)
     if args.save_scratch_mask and scratch_mask_preview is not None:
         save_scratch_mask_preview(ffmpeg, scratch_mask_preview, output, info)
-    write_signature(output, sig)
+    write_signature(output, output_sig)
     print(f"Wrote Clean Up video: {output}", flush=True)
     return 0
 

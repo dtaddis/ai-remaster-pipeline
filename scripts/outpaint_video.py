@@ -59,8 +59,8 @@ from dependency_manager import (
 )
 from prepare_outpaint_input import default_output as default_prepared_output
 from prepare_outpaint_input import even, parse_aspect, probe_video
-from stream_copy import copy_head, count_video_packets
-from intermediate_video import audio_codec_args as intermediate_audio_codec_args, codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args, existing_comfy_render
+from stream_copy import common_pix_fmt, copy_head, copy_join, count_video_packets, is_rgb, stream_format
+from intermediate_video import audio_codec_args as intermediate_audio_codec_args, canonical_profile, codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args, existing_comfy_render, joined_signature
 from outpaint_geometry import source_placement
 from ltx_outpaint_workflow_adapter import (
     ADAPTER_ID as LTX_WORKFLOW_ADAPTER,
@@ -3345,34 +3345,42 @@ def _same_codec_as_pieces(ffmpeg: str, source: Path, intermediate_profile: str) 
     return bool(match) and match.group(1) == wanted
 
 
-def make_piece(ffmpeg: str, source: Path, target: Path, start_frame: int, frame_count: int, fps: float, intermediate_profile: str = "high") -> None:
+def _format_filter(pix_fmt: str) -> str:
+    return f",format={pix_fmt}" if pix_fmt else ""
+
+
+def make_piece(ffmpeg: str, source: Path, target: Path, start_frame: int, frame_count: int, fps: float, intermediate_profile: str = "high", pix_fmt: str = "") -> None:
     # A piece from the start of its chunk (the first chunk, or a whole one-chunk clip) only cuts
     # the end, so its packets are copied; a later start needs a keyframe there, hence an encode.
     # Copying is only safe when the chunk already uses the pieces' codec: ComfyUI renders are
     # H.264 for the lossy profiles while re-encoded pieces are VP9, and the concat join cannot
     # switch decoders mid-stream (it failed with "Invalid data" after the first piece).
-    if start_frame == 0 and _same_codec_as_pieces(ffmpeg, source, intermediate_profile) and copy_head(ffmpeg, source, target, frame_count, container_args(str(target), intermediate_profile)):
+    # ``pix_fmt`` asks for an encode in that format: FFV1 pieces that will be joined to others must
+    # all come from the same encoder settings, and a ComfyUI render's differ from ours (issue #76).
+    if not pix_fmt and start_frame == 0 and _same_codec_as_pieces(ffmpeg, source, intermediate_profile) and copy_head(ffmpeg, source, target, frame_count, container_args(str(target), intermediate_profile)):
         return
-    vf =f"trim=start_frame={start_frame}:end_frame={start_frame + frame_count},setpts=N/({fps:.8f}*TB),fps={fps:.8f},setsar=1"
+    vf = f"trim=start_frame={start_frame}:end_frame={start_frame + frame_count},setpts=N/({fps:.8f}*TB),fps={fps:.8f},setsar=1{_format_filter(pix_fmt)}"
     subprocess.run([ffmpeg, "-y", "-i", str(source), "-vf", vf, "-an", "-r", f"{fps:.8f}", "-fps_mode", "cfr", *intermediate_codec_args(intermediate_profile, fast=True), *container_args(str(target), intermediate_profile), str(target)], check=True)
 
 
-def make_gap_piece(ffmpeg: str, source: Path, target: Path, frame_count: int, fps: float, intermediate_profile: str = "high") -> None:
+def make_gap_piece(ffmpeg: str, source: Path, target: Path, frame_count: int, fps: float, intermediate_profile: str = "high", pix_fmt: str = "") -> None:
     if frame_count <= 0:
         return
     info = probe_video(source)
     last = max(0, int(info["frames"]) - 1)
     duration = frame_count / fps
-    vf = f"trim=start_frame={last}:end_frame={last + 1},setpts=N/({fps:.8f}*TB),tpad=stop_mode=clone:stop_duration={duration:.8f},trim=end_frame={frame_count},fps={fps:.8f},setsar=1"
+    vf = f"trim=start_frame={last}:end_frame={last + 1},setpts=N/({fps:.8f}*TB),tpad=stop_mode=clone:stop_duration={duration:.8f},trim=end_frame={frame_count},fps={fps:.8f},setsar=1{_format_filter(pix_fmt)}"
     subprocess.run([ffmpeg, "-y", "-i", str(source), "-vf", vf, "-an", "-r", f"{fps:.8f}", "-fps_mode", "cfr", *intermediate_codec_args(intermediate_profile, fast=True), *container_args(str(target), intermediate_profile), str(target)], check=True)
 
 
-def make_crossfade_piece(ffmpeg: str, first: Path, first_start: int, second: Path, frame_count: int, target: Path, fps: float, intermediate_profile: str = "high") -> None:
+def make_crossfade_piece(ffmpeg: str, first: Path, first_start: int, second: Path, frame_count: int, target: Path, fps: float, intermediate_profile: str = "high", pix_fmt: str = "") -> None:
     """``frame_count`` frames dissolving linearly from ``first`` (from ``first_start``) into ``second`` (from 0)."""
+    # RGB renders are blended as RGB, so a lossless dissolve never goes through YUV and back.
+    blend_format = ("gbrp12le" if is_rgb(pix_fmt) else "yuv444p12le") if pix_fmt else "yuv444p10le"
     graph = (
-        f"[0:v]trim=start_frame={first_start}:end_frame={first_start + frame_count},setpts=N/({fps:.8f}*TB),format=yuv444p10le[a];"
-        f"[1:v]trim=start_frame=0:end_frame={frame_count},setpts=N/({fps:.8f}*TB),format=yuv444p10le[b];"
-        f"[a][b]blend=all_expr='A*(1-(N+0.5)/{frame_count})+B*((N+0.5)/{frame_count})',fps={fps:.8f},setsar=1[v]"
+        f"[0:v]trim=start_frame={first_start}:end_frame={first_start + frame_count},setpts=N/({fps:.8f}*TB),format={blend_format}[a];"
+        f"[1:v]trim=start_frame=0:end_frame={frame_count},setpts=N/({fps:.8f}*TB),format={blend_format}[b];"
+        f"[a][b]blend=all_expr='A*(1-(N+0.5)/{frame_count})+B*((N+0.5)/{frame_count})',fps={fps:.8f},setsar=1{_format_filter(pix_fmt)}[v]"
     )
     subprocess.run([ffmpeg, "-y", "-i", str(first), "-i", str(second), "-filter_complex", graph, "-map", "[v]", "-an", "-frames:v", str(frame_count), "-r", f"{fps:.8f}", "-fps_mode", "cfr", *intermediate_codec_args(intermediate_profile, fast=True), *container_args(str(target), intermediate_profile), str(target)], check=True)
 
@@ -3386,6 +3394,12 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
     if len(chunks) != len(ranges):
         raise RuntimeError(f"Chunk/range mismatch: {len(chunks)} chunks for {len(ranges)} ranges.")
     total_frames = ranges[-1][2]
+    lossless = canonical_profile(intermediate_profile) == "lossless"
+    # Joined FFV1 pieces share the first one's header, so every piece is encoded in one format. A
+    # single chunk that covers the whole clip is joined to nothing and keeps its packets as they are.
+    piece_format = ""
+    if lossless and (len(chunks) > 1 or int(probe_video(chunks[0])["frames"]) < total_frames):
+        piece_format = common_pix_fmt([stream_format(ffmpeg, chunk)[4] for chunk in chunks])
     with tempfile.TemporaryDirectory(prefix="arp_stitch_") as tmp_text:
         tmp = Path(tmp_text)
         list_file = tmp / "chunks.txt"
@@ -3402,7 +3416,7 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
                 if previous_piece is None:
                     raise RuntimeError(f"First outpaint chunk starts after frame 0: {start_frame}")
                 gap_piece = tmp / f"gap_{index:04d}_{cursor:06d}_{start_frame:06d}.mkv"
-                make_gap_piece(ffmpeg, previous_piece, gap_piece, gap, fps, intermediate_profile)
+                make_gap_piece(ffmpeg, previous_piece, gap_piece, gap, fps, intermediate_profile, piece_format)
                 piece_paths.append(gap_piece)
                 previous_piece = gap_piece
                 cursor = start_frame
@@ -3429,7 +3443,7 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
             available = min(max(0, raw_frames - trim_start), needed)
             if available > 0:
                 piece = tmp / f"piece_{index:04d}_{cursor:06d}.mkv"
-                make_piece(ffmpeg, chunk, piece, trim_start, available, fps, intermediate_profile)
+                make_piece(ffmpeg, chunk, piece, trim_start, available, fps, intermediate_profile, piece_format)
                 piece_paths.append(piece)
                 previous_piece = piece
                 cursor += available
@@ -3440,7 +3454,7 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
                 next_chunk, count, local_start = crossfade
                 piece = tmp / f"xfade_{index:04d}_{cursor:06d}.mkv"
                 print(f"Stitch chunk {index + 1}: crossfading into chunk {index + 2} over frames {cursor}-{cursor + count}", flush=True)
-                make_crossfade_piece(ffmpeg, chunk, local_start, next_chunk, count, piece, fps, intermediate_profile)
+                make_crossfade_piece(ffmpeg, chunk, local_start, next_chunk, count, piece, fps, intermediate_profile, piece_format)
                 piece_paths.append(piece)
                 previous_piece = piece
                 cursor += count
@@ -3450,7 +3464,7 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
             if previous_piece is None:
                 raise RuntimeError("No usable outpaint chunk frames were produced.")
             gap_piece = tmp / f"gap_final_{cursor:06d}_{total_frames:06d}.mkv"
-            make_gap_piece(ffmpeg, previous_piece, gap_piece, gap, fps, intermediate_profile)
+            make_gap_piece(ffmpeg, previous_piece, gap_piece, gap, fps, intermediate_profile, piece_format)
             piece_paths.append(gap_piece)
             cursor = total_frames
         list_file.write_text("".join(f"file '{path.as_posix()}'\n" for path in piece_paths), encoding="utf-8")
@@ -3460,6 +3474,13 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
         # long as all the pieces together and cost another generation). The exact packet count
         # guards the join; anything unexpected falls back to the frame-accurate re-encode.
         print(f"Joining {len(piece_paths)} piece(s) into {output.name} ({total_frames} frames)", flush=True)
+        if lossless:
+            # copy_join checks the FFV1 headers, which a frame count cannot. The re-encode below reads
+            # through the concat demuxer, which has the same one-header fault, so it is no fallback.
+            if not copy_join(ffmpeg, piece_paths, partial, total_frames, container_args(str(partial), intermediate_profile)):
+                raise RuntimeError(f"The lossless outpaint pieces could not be joined into {output.name}.")
+            replace_with_retry(partial, output, f"Stitched outpaint video {output.name}")
+            return
         subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_file), "-map", "0:v:0", "-c", "copy", *container_args(str(partial), intermediate_profile), str(partial)], check=True)
         joined_frames = count_video_packets(ffmpeg, partial)
         if joined_frames != total_frames:
@@ -3945,6 +3966,7 @@ def main() -> int:
         if args.seed_qwen_guides:
             chunk_overrides = apply_qwen_seed_guides(args, generation_prepared, ranges, chunk_manifest)
         raw_sig = raw_signature(args, workflow_path, generation_prepared, chunk_manifest=chunk_manifest)  # outer whole-run signature
+        raw_sig.update(joined_signature(args.intermediate_profile))
         generation_fps = float(prepared_info["fps"] or 24.0)
         source_fps = generation_fps
         if args.frame_masks:

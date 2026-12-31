@@ -85,6 +85,17 @@ def existing_comfy_render(path: Path) -> Path:
     return other if not path.exists() and other.exists() else path
 
 
+def joined_signature(profile: str | None) -> dict[str, object]:
+    """Extra signature keys for a file joined from several clips, so faulty old joins are rebuilt.
+
+    Lossless joins used to stream-copy FFV1 clips with different headers, which decoded to garbage
+    after the first clip (issue #76). Sign only the joined file with this, never the chunks it is
+    made from: those were rendered correctly and are expensive to make again.
+    """
+
+    return {"lossless_join": 2} if canonical_profile(profile) == "lossless" else {}
+
+
 def container_args(path: str, profile: str | None) -> list[str]:
     # Force Matroska even for legacy cache filenames whose suffix predates the
     # profile migration. Newly created user-visible intermediates use .mkv.
